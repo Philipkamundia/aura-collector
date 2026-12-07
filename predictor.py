@@ -221,9 +221,11 @@ class PhaseLookup:
             # Resolve from DB cache using match_id if available.
             if iteration == 0 and match_id and match_id in self._id_to_iter:
                 iteration = self._id_to_iter[match_id]
+                logger.debug(f"Resolved iter={iteration} for match_id={match_id}")
 
             if iteration == 0:
                 # Still unknown — cannot compute phase
+                logger.debug(f"Cannot resolve iteration for match_id={match_id}")
                 return None
 
             phase = (iteration - self._base[lg]) % 4
@@ -529,6 +531,13 @@ class PredictionEngine:
             pred = self.lookup.predict(
                 league, team1_id, team2_id, iteration, kickoff,
                 match_id=match_id
+            )
+
+            # Log every pre-match scan result for diagnostics
+            logger.info(
+                f"PRE-MATCH [{league}] {team1_name} vs {team2_name} "
+                f"id={match_id} iter={iteration} secs={secs_to_kick} "
+                f"pred={'✅ '+pred['result'] if pred else '❌ none'}"
             )
             if pred is None:
                 continue
