@@ -489,16 +489,15 @@ class PredictionEngine:
                     self._pending[match_id]['in_play'] = True
                 continue
 
-            # Already sent alert for this match?
+            secs_to_kick = kickoff - now
+
+            # Already sent alert — skip
             if match_id in self._pending and self._pending[match_id].get('alerted'):
                 continue
 
-            secs_to_kick = kickoff - now
             if secs_to_kick < 0:
-                # Already kicked off, not in-play status yet — skip
                 continue
             if secs_to_kick > 7200:
-                # More than 2 hours away — too early to track
                 continue
 
             # Look up prediction
@@ -508,38 +507,35 @@ class PredictionEngine:
             if pred is None:
                 continue
 
-            # Only alert within ALERT_BEFORE_KICKOFF_SECS of kickoff
-            if secs_to_kick > config.ALERT_BEFORE_KICKOFF_SECS:
-                # Too early — log it but don't alert yet
+            # Always update/create the pending entry with fresh data
+            self._pending[match_id] = {
+                'pred':           pred,
+                'team1_name':     team1_name,
+                'team2_name':     team2_name,
+                'kickoff':        kickoff,
+                'league':         league,
+                'alerted':        False,
+                'in_play':        False,
+                'result_checked': False,
+                'match_id':       match_id,
+            }
+
+            # Fire immediately if within alert window
+            if secs_to_kick <= config.ALERT_BEFORE_KICKOFF_SECS:
+                self._fire_alert(match_id, pred, team1_name, team2_name,
+                                 kickoff, secs_to_kick)
+            else:
                 logger.info(
-                    f"Upcoming [{league}] {team1_name} vs {team2_name} "
-                    f"→ {pred['result']} in {secs_to_kick}s (waiting to alert)"
+                    f"Tracking [{league}] {team1_name} vs {team2_name} "
+                    f"→ {pred['result']}  kicks in {secs_to_kick}s"
                 )
-                # Schedule tracking so we alert at the right time
-                self._pending[match_id] = {
-                    'pred':        pred,
-                    'team1_name':  team1_name,
-                    'team2_name':  team2_name,
-                    'kickoff':     kickoff,
-                    'league':      league,
-                    'alerted':     False,
-                    'in_play':     False,
-                    'result_checked': False,
-                    'match_id':    match_id,
-                }
-                continue
 
-            # Within alert window — send now
-            self._fire_alert(match_id, pred, team1_name, team2_name,
-                             kickoff, secs_to_kick)
-
-        # For matches already tracked — fire alert when they enter the window
+        # For tracked matches not currently in feed — fire when window reached
         for mid, state in list(self._pending.items()):
             if state.get('alerted') or state.get('result_checked'):
                 continue
             secs_to_kick = state['kickoff'] - now
             if secs_to_kick < 0:
-                # Missed the window — still fire once
                 self._fire_alert(
                     mid, state['pred'],
                     state['team1_name'], state['team2_name'],
