@@ -413,23 +413,43 @@ class MatchMonitor:
                     self.db.backfill_odds(self.match_id, odds)
                     logger.info(f"[{self.match_id}] ✅ Back-filled odds")
 
-            # Score delta — record each goal we witnessed with timing
+            # Extract live 1X2 odds at this exact moment (G=1)
+            # These are the in-play odds right after the goal — what the
+            # market is offering on match winner at this score/minute.
+            live_1x2 = {}
+            for group in ge:
+                if group.get("G") == 1:
+                    flat = [e for row_ in group.get("E", [])
+                            for e in (row_ if isinstance(row_, list) else [row_])]
+                    open_e = [e for e in flat if not e.get("B", False)]
+                    by_t   = {e["T"]: e for e in open_e if "T" in e}
+                    if by_t:
+                        live_1x2 = {
+                            "lh": by_t.get(1, {}).get("C"),
+                            "ld": by_t.get(2, {}).get("C"),
+                            "la": by_t.get(3, {}).get("C"),
+                        }
+                    break
+
+            # Score delta — record each goal with timing + live odds snapshot
             if t1_score > row["team1_score"]:
                 self.db.record_goal(
-                    self.match_id, {"T": 1, "M": minute, "H": half}
+                    self.match_id, {"T": 1, "M": minute, "H": half, **live_1x2}
                 )
                 logger.info(
                     f"[{self.match_id}] ⚽ GOAL — "
                     f"{row['team1_name']} | min {minute} H{half}"
+                    + (f" | live {live_1x2.get('lh')}/{live_1x2.get('ld')}/{live_1x2.get('la')}" if live_1x2 else "")
                 )
 
             if t2_score > row["team2_score"]:
                 self.db.record_goal(
-                    self.match_id, {"T": 2, "M": minute, "H": half}
+                    self.match_id, {"T": 2, "M": minute, "H": half, **live_1x2}
                 )
                 logger.info(
                     f"[{self.match_id}] ⚽ GOAL — "
                     f"{row['team2_name']} | min {minute} H{half}"
+                    + (f" | live {live_1x2.get('lh')}/{live_1x2.get('ld')}/{live_1x2.get('la')}" if live_1x2 else "")
                 )
 
         # ── Odd lock tracking ────────────────────────────────────────────────
