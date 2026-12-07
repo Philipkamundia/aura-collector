@@ -58,6 +58,15 @@ RESULT_LABEL = {
 
 RESULT_EMOJI = {"H": "🟢", "D": "🟡", "A": "🔴"}
 
+
+def _h(text: str) -> str:
+    """Escape HTML special characters for Telegram HTML parse mode.
+    Only <, >, and & need escaping. Everything else is safe."""
+    return (str(text)
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;"))
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Database connection
 # ─────────────────────────────────────────────────────────────────────────────
@@ -290,23 +299,24 @@ def format_alert(pred: dict, t1_name: str, t2_name: str,
     emoji       = RESULT_EMOJI[res]
     kick_dt     = datetime.datetime.fromtimestamp(kickoff_time)
     kick_str    = kick_dt.strftime("%Y-%m-%d %H:%M")
-    phase_human = pred['phase'] + 1   # 1-based for humans
+    phase_human = pred['phase'] + 1
     count       = pred['count']
     conf        = "HIGH" if count >= 3 else ("MEDIUM" if count == 2 else "LOW")
     sample_sc   = pred['scores'][-1] if pred['scores'] else "?"
-    secs_str    = f"{secs_to_kick}s" if secs_to_kick >= 60 else f"{secs_to_kick}s"
     if secs_to_kick >= 60:
         secs_str = f"{secs_to_kick // 60}m {secs_to_kick % 60}s"
+    else:
+        secs_str = f"{secs_to_kick}s"
 
     lines = [
         "🎯 <b>AURA PREDICTION</b>",
         "",
-        f"🏆 <b>{pred['league']}</b>",
-        f"⚽ {t1_name} <b>vs</b> {t2_name}",
+        f"🏆 <b>{_h(pred['league'])}</b>",
+        f"⚽ {_h(t1_name)} <b>vs</b> {_h(t2_name)}",
         "",
         f"{emoji} <b>Predicted: {label}</b>",
-        f"📊 Phase {phase_human}/4  |  Seen {count}× before",
-        f"💡 Confidence: {conf}  |  Past score: {sample_sc}",
+        f"📊 Phase {phase_human}/4  |  Seen {count}x before",
+        f"💡 Confidence: {conf}  |  Past score: {_h(sample_sc)}",
         "",
         f"⏰ Kickoff in {secs_str}",
         f"🔁 Iteration {pred['iteration']}",
@@ -318,16 +328,16 @@ def format_alert(pred: dict, t1_name: str, t2_name: str,
 def format_result(pred: dict, t1_name: str, t2_name: str,
                   actual_result: str, actual_score: str) -> str:
     """Format the Telegram result confirmation."""
-    correct = pred['result'] == actual_result
-    icon    = "✅" if correct else "❌"
+    correct      = pred['result'] == actual_result
+    icon         = "✅" if correct else "❌"
     pred_label   = RESULT_LABEL[pred['result']]
     actual_label = RESULT_LABEL[actual_result]
     lines = [
         f"{icon} <b>AURA RESULT</b>",
         "",
-        f"🏆 {pred['league']}",
-        f"⚽ {t1_name} vs {t2_name}",
-        f"📋 Score: <b>{actual_score}</b>",
+        f"🏆 {_h(pred['league'])}",
+        f"⚽ {_h(t1_name)} vs {_h(t2_name)}",
+        f"📋 Score: <b>{_h(actual_score)}</b>",
         "",
         f"🎯 Predicted: {pred_label}",
         f"📌 Actual:    {actual_label}",
@@ -461,7 +471,7 @@ class PredictionEngine:
 
         for lg in sorted(league_counts):
             n = league_counts[lg]
-            lines.append(f"  📊 {lg}: {n} matchups mapped")
+            lines.append(f"  📊 {_h(lg)}: {n} matchups mapped")
 
         lines += ["", "Watching for upcoming matches…"]
         send_telegram("\n".join(lines))
@@ -489,8 +499,11 @@ class PredictionEngine:
             team1_name  = entry.get("O1", "?")
             team2_name  = entry.get("O2", "?")
 
-            if not kickoff or not iteration:
+            if not kickoff:
                 continue
+
+            # iteration may be 0 for pre-match entries (API omits SC.S array)
+            # We resolve it from the DB cache inside predict() using match_id
 
             # Only pre-match entries — these have a future kickoff_time
             is_prematch = status in ("Pre-match bets", "Pre-game betting", "")
