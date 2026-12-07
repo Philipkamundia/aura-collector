@@ -12,33 +12,12 @@
 # =============================================================================
 
 import logging
-import os
 import signal
 import sys
 import threading
 import time
 
 import config
-
-# Debug: print all env vars that matter at startup
-logging.basicConfig(
-    level=getattr(logging, config.LOG_LEVEL),
-    format=config.LOG_FORMAT,
-)
-logger = logging.getLogger(__name__)
-
-def _log_env():
-    db_url = os.environ.get("DATABASE_URL", "NOT SET")
-    # Mask password for log safety
-    if db_url and "@" in db_url:
-        parts   = db_url.split("@")
-        masked  = parts[0].rsplit(":", 1)[0] + ":***@" + parts[1]
-    else:
-        masked = db_url
-    logger.info(f"ENV DATABASE_URL  = {masked}")
-    logger.info(f"ENV TELEGRAM_TOKEN set: {bool(os.environ.get('TELEGRAM_BOT_TOKEN'))}")
-    logger.info(f"ENV TELEGRAM_CHAT  set: {bool(os.environ.get('TELEGRAM_CHAT_ID'))}")
-    logger.info(f"ENV LOG_LEVEL      = {os.environ.get('LOG_LEVEL', 'NOT SET')}")
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL),
@@ -57,7 +36,6 @@ def run_collector():
     while True:
         try:
             logger.info("[COLLECTOR] Starting…")
-            # Clear singleton so a fresh connection is made on restart
             db_module.Database._instances.clear()
             db     = db_module.Database(config.DATABASE_URL)
             engine = Engine(db)
@@ -97,7 +75,6 @@ def main():
     logger.info("=" * 60)
     logger.info("AURA — Starting collector + predictor on single server")
     logger.info("=" * 60)
-    _log_env()
 
     # Graceful shutdown on SIGINT / SIGTERM
     shutdown = threading.Event()
@@ -110,7 +87,7 @@ def main():
     signal.signal(signal.SIGINT,  handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
 
-    # Start both threads as daemons so they die with the main process
+    # Start collector first
     collector_thread = threading.Thread(
         target=run_collector,
         name="collector",
@@ -125,14 +102,13 @@ def main():
     collector_thread.start()
     logger.info("[MAIN] Collector thread started.")
 
-    # Give collector 5 seconds to initialise before predictor starts
-    # (so the DB schema is ready and the first scan has run)
+    # Give collector 5 seconds to initialise DB before predictor starts
     time.sleep(5)
 
     predictor_thread.start()
     logger.info("[MAIN] Predictor thread started.")
 
-    # Keep main thread alive — monitor both threads and log if one dies
+    # Keep main thread alive — monitor and restart dead threads
     while not shutdown.is_set():
         if not collector_thread.is_alive():
             logger.error("[MAIN] Collector thread died — restarting.")
