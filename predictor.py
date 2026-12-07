@@ -223,6 +223,21 @@ class PhaseLookup:
                 iteration = self._id_to_iter[match_id]
                 logger.debug(f"Resolved iter={iteration} for match_id={match_id}")
 
+            if iteration == 0 and match_id:
+                # Not in cache — query DB directly (match may have been
+                # created by collector after last rebuild)
+                try:
+                    rows = db_query(
+                        "SELECT iteration FROM matches WHERE id = %s",
+                        (match_id,)
+                    )
+                    if rows:
+                        iteration = rows[0]['iteration']
+                        self._id_to_iter[match_id] = iteration
+                        logger.debug(f"DB-resolved iter={iteration} for match_id={match_id}")
+                except Exception as e:
+                    logger.debug(f"DB lookup failed for match_id={match_id}: {e}")
+
             if iteration == 0:
                 # Still unknown — cannot compute phase
                 logger.debug(f"Cannot resolve iteration for match_id={match_id}")
