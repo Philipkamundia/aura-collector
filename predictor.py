@@ -94,16 +94,20 @@ class PhaseLookup:
 
     def __init__(self):
         self._lock   = threading.Lock()
-        self._table  = {}          # (league, t1, t2, phase) → entry
-        self._base   = {}          # league → base_iteration
-        self._iter_first_kickoff = {}  # (league, iteration) → min kickoff_time
-        self._iter_match_counts  = {}  # (league, iteration) → match count
+        self._table  = {}
+        self._base   = {}
+        self._iter_first_kickoff = {}
+        self._iter_match_counts  = {}
+        self._id_to_iter         = {}
         self._built  = False
         self._last_rebuild = 0
 
     def rebuild(self):
-        """Load all finished matches and (re)build the lookup table."""
+        """Load all finished AND live matches to build the lookup table
+        and also cache (match_id → iteration) for pre-match lookups."""
         logger.info("PhaseLookup: rebuilding from database…")
+
+        # Finished matches → lookup table
         rows = db_query("""
             SELECT league, iteration, team1_id, team2_id,
                    team1_name, team2_name,
@@ -115,6 +119,15 @@ class PhaseLookup:
               AND league NOT LIKE '%%Simulation%%'
             ORDER BY league, iteration
         """)
+
+        # All matches (including live/upcoming) → id→iteration cache
+        all_rows = db_query("""
+            SELECT id, league, iteration, team1_id, team2_id, kickoff_time
+            FROM matches
+            WHERE league NOT LIKE '%%Italy%%'
+              AND league NOT LIKE '%%Simulation%%'
+        """)
+        id_to_iter = {r['id']: r['iteration'] for r in all_rows}
 
         # Compute base iteration per league
         base = {}
@@ -168,6 +181,7 @@ class PhaseLookup:
             self._base               = base
             self._iter_first_kickoff = iter_first
             self._iter_match_counts  = dict(iter_counts)
+            self._id_to_iter         = id_to_iter
             self._built              = True
             self._last_rebuild       = time.time()
 
@@ -181,7 +195,8 @@ class PhaseLookup:
         return league.replace('FC 26.', '').replace(' Championship', '').strip()
 
     def predict(self, league: str, team1_id: int, team2_id: int,
-                iteration: int, kickoff_time: int) -> dict | None:
+                iteration: int, kickoff_time: int,
+                match_id: int = 0) -> dict | None:
         """
         Return prediction dict or None if:
           - league/pair/phase not in table
@@ -189,8 +204,17 @@ class PhaseLookup:
           - kickoff is within ITER_BOUNDARY_SAFETY_SECS of the iteration start
         """
         with self._lock:
-            lg    = self._norm(league)
+            lg = self._norm(league)
             if lg not in self._base:
+                return None
+
+            # Pre-match entries have no S array → iteration=0 from feed.
+            # Resolve from DB cache using match_id if available.
+            if iteration == 0 and match_id and match_id in self._id_to_iter:
+                iteration = self._id_to_iter[match_id]
+
+            if iteration == 0:
+                # Still unknown — cannot compute phase
                 return None
 
             phase = (iteration - self._base[lg]) % 4
@@ -201,29 +225,16 @@ class PhaseLookup:
             if entry['conflict']:
                 return None
 
-            # ── Iteration boundary safety check ──────────────────────────
-            # Each match has its own kickoff_time staggered 20 minutes apart.
-            # The iteration number is fixed per match — there is no transition
-            # ambiguity at the match level.
-            #
-            # We only suppress if this specific match's kickoff_time is
-            # earlier than our known first kickoff for this iteration.
-            # That would mean the API returned an unexpected iteration number.
+            # Boundary check — suppress if kickoff precedes known first
+            # kickoff for this (league, iteration)
             iter_key   = (lg, iteration)
             first_kick = self._iter_first_kickoff.get(iter_key)
-
             if first_kick is not None and kickoff_time < first_kick:
-                # Kickoff is before the earliest match we've seen for this
-                # (league, iteration) — the iteration number may be stale.
                 logger.debug(
                     f"Suppressed: {lg} iter={iteration} "
                     f"kickoff={kickoff_time} < known_first={first_kick}"
                 )
                 return None
-
-            # If we have never seen this iteration before, it is brand new.
-            # Allow it — the phase is computed correctly from the base.
-            # (The base itself won't change since we only ever increment.)
 
             return {
                 'league':    lg,
@@ -500,9 +511,11 @@ class PredictionEngine:
             if secs_to_kick > 7200:
                 continue
 
-            # Look up prediction
+            # Look up prediction — pass match_id so we can resolve
+            # iteration from DB cache when feed returns iteration=0
             pred = self.lookup.predict(
-                league, team1_id, team2_id, iteration, kickoff
+                league, team1_id, team2_id, iteration, kickoff,
+                match_id=match_id
             )
             if pred is None:
                 continue
