@@ -25,7 +25,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-RESTART_DELAY = 10   # seconds before restarting a crashed thread
+RESTART_DELAY = 10
 
 
 def run_collector():
@@ -82,10 +82,16 @@ def main():
     def handle_signal(signum, frame):
         logger.info("Shutdown signal received — stopping.")
         shutdown.set()
+        reporter.stop()
         sys.exit(0)
 
     signal.signal(signal.SIGINT,  handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
+
+    # Start reporter (daily check + weekly report)
+    from reporter import Reporter
+    reporter = Reporter()
+    reporter.start()
 
     # Start collector first
     collector_thread = threading.Thread(
