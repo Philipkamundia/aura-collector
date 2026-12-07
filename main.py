@@ -12,12 +12,33 @@
 # =============================================================================
 
 import logging
+import os
 import signal
 import sys
 import threading
 import time
 
 import config
+
+# Debug: print all env vars that matter at startup
+logging.basicConfig(
+    level=getattr(logging, config.LOG_LEVEL),
+    format=config.LOG_FORMAT,
+)
+logger = logging.getLogger(__name__)
+
+def _log_env():
+    db_url = os.environ.get("DATABASE_URL", "NOT SET")
+    # Mask password for log safety
+    if db_url and "@" in db_url:
+        parts   = db_url.split("@")
+        masked  = parts[0].rsplit(":", 1)[0] + ":***@" + parts[1]
+    else:
+        masked = db_url
+    logger.info(f"ENV DATABASE_URL  = {masked}")
+    logger.info(f"ENV TELEGRAM_TOKEN set: {bool(os.environ.get('TELEGRAM_BOT_TOKEN'))}")
+    logger.info(f"ENV TELEGRAM_CHAT  set: {bool(os.environ.get('TELEGRAM_CHAT_ID'))}")
+    logger.info(f"ENV LOG_LEVEL      = {os.environ.get('LOG_LEVEL', 'NOT SET')}")
 
 logging.basicConfig(
     level=getattr(logging, config.LOG_LEVEL),
@@ -76,6 +97,7 @@ def main():
     logger.info("=" * 60)
     logger.info("AURA — Starting collector + predictor on single server")
     logger.info("=" * 60)
+    _log_env()
 
     # Graceful shutdown on SIGINT / SIGTERM
     shutdown = threading.Event()
