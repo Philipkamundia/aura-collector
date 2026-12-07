@@ -229,11 +229,10 @@ class Database:
 
     def _connect(self):
         if not self._dsn:
-            logger.error(
+            raise ValueError(
                 "DATABASE_URL is not set. "
                 "Export it as an environment variable before starting."
             )
-            sys.exit(1)
 
         for attempt in range(3):
             try:
@@ -256,8 +255,8 @@ class Database:
                 logger.warning(f"Connection attempt {attempt + 1} failed: {e}")
                 time.sleep(3)
 
-        logger.error("Could not connect to PostgreSQL after 3 attempts — exiting.")
-        sys.exit(1)
+        logger.error("Could not connect to PostgreSQL after 3 attempts — raising.")
+        raise ConnectionError("PostgreSQL unavailable after 3 attempts")
 
     # ── schema ────────────────────────────────────────────────────────────────
 

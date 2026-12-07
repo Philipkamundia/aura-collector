@@ -31,37 +31,45 @@ RESTART_DELAY = 10   # seconds before restarting a crashed thread
 def run_collector():
     """Runs the collector engine. Restarts on any unhandled exception."""
     from collector import Engine
-    from database import Database
+    import database as db_module
+    backoff = RESTART_DELAY
     while True:
         try:
             logger.info("[COLLECTOR] Starting…")
-            db     = Database(config.DATABASE_URL)
+            # Clear singleton so a fresh connection is made on restart
+            db_module.Database._instances.clear()
+            db     = db_module.Database(config.DATABASE_URL)
             engine = Engine(db)
             engine.run()
+            backoff = RESTART_DELAY
         except SystemExit:
             logger.info("[COLLECTOR] SystemExit — shutting down.")
             raise
         except Exception as e:
             logger.error(f"[COLLECTOR] Crashed: {e}", exc_info=True)
-            logger.info(f"[COLLECTOR] Restarting in {RESTART_DELAY}s…")
-            time.sleep(RESTART_DELAY)
+            logger.info(f"[COLLECTOR] Restarting in {backoff}s…")
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
 
 
 def run_predictor():
     """Runs the prediction engine. Restarts on any unhandled exception."""
     from predictor import PredictionEngine
+    backoff = RESTART_DELAY
     while True:
         try:
             logger.info("[PREDICTOR] Starting…")
             engine = PredictionEngine()
             engine.run()
+            backoff = RESTART_DELAY
         except SystemExit:
             logger.info("[PREDICTOR] SystemExit — shutting down.")
             raise
         except Exception as e:
             logger.error(f"[PREDICTOR] Crashed: {e}", exc_info=True)
-            logger.info(f"[PREDICTOR] Restarting in {RESTART_DELAY}s…")
-            time.sleep(RESTART_DELAY)
+            logger.info(f"[PREDICTOR] Restarting in {backoff}s…")
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
 
 
 def main():

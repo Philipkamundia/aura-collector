@@ -501,8 +501,10 @@ class Engine:
         self.shutdown = threading.Event()
         self._monitors: dict[int, MatchMonitor] = {}
 
-        signal.signal(signal.SIGINT,  self._handle_shutdown)
-        signal.signal(signal.SIGTERM, self._handle_shutdown)
+        # Only register signal handlers when running in the main thread
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGINT,  self._handle_shutdown)
+            signal.signal(signal.SIGTERM, self._handle_shutdown)
 
     def _handle_shutdown(self, signum, frame):
         logger.info("Shutdown signal received.")
