@@ -202,24 +202,28 @@ class PhaseLookup:
                 return None
 
             # ── Iteration boundary safety check ──────────────────────────
-            # Suppress alerts for matches that kick off too close to the
-            # start of the iteration.  "Too close" = within
-            # ITER_BOUNDARY_SAFETY_SECS of the first match of this iteration.
-            iter_key    = (lg, iteration)
-            first_kick  = self._iter_first_kickoff.get(iter_key)
-            if first_kick is None:
-                # We haven't seen this iteration yet — it's brand new.
-                # Cannot verify boundary — suppress.
-                return None
+            # Each match has its own kickoff_time staggered 20 minutes apart.
+            # The iteration number is fixed per match — there is no transition
+            # ambiguity at the match level.
+            #
+            # We only suppress if this specific match's kickoff_time is
+            # earlier than our known first kickoff for this iteration.
+            # That would mean the API returned an unexpected iteration number.
+            iter_key   = (lg, iteration)
+            first_kick = self._iter_first_kickoff.get(iter_key)
 
-            boundary_gap = kickoff_time - first_kick
-            if boundary_gap < config.ITER_BOUNDARY_SAFETY_SECS:
+            if first_kick is not None and kickoff_time < first_kick:
+                # Kickoff is before the earliest match we've seen for this
+                # (league, iteration) — the iteration number may be stale.
                 logger.debug(
                     f"Suppressed: {lg} iter={iteration} "
-                    f"boundary_gap={boundary_gap}s < "
-                    f"{config.ITER_BOUNDARY_SAFETY_SECS}s"
+                    f"kickoff={kickoff_time} < known_first={first_kick}"
                 )
                 return None
+
+            # If we have never seen this iteration before, it is brand new.
+            # Allow it — the phase is computed correctly from the base.
+            # (The base itself won't change since we only ever increment.)
 
             return {
                 'league':    lg,
@@ -473,21 +477,24 @@ class PredictionEngine:
             if not kickoff or not iteration:
                 continue
 
-            # Only pre-match entries
+            # Only pre-match entries — these have a future kickoff_time
             is_prematch = status in ("Pre-match bets", "Pre-game betting", "")
             if not is_prematch:
-                # Match already in play — check result if we were tracking it
+                # Match is in-play or finished — check result if we alerted
                 if match_id in self._pending and not self._pending[match_id].get('result_checked'):
                     self._pending[match_id]['in_play'] = True
                 continue
 
-            # Already alerted?
-            if match_id in self._pending:
+            # Already sent alert for this match?
+            if match_id in self._pending and self._pending[match_id].get('alerted'):
                 continue
 
             secs_to_kick = kickoff - now
-            if secs_to_kick < 0 or secs_to_kick > 3600:
-                # Either already kicked off or too far away (>1 hour)
+            if secs_to_kick < 0:
+                # Already kicked off, not in-play status yet — skip
+                continue
+            if secs_to_kick > 7200:
+                # More than 2 hours away — too early to track
                 continue
 
             # Look up prediction
@@ -522,12 +529,19 @@ class PredictionEngine:
             self._fire_alert(match_id, pred, team1_name, team2_name,
                              kickoff, secs_to_kick)
 
-        # Check pending matches that are approaching kickoff
+        # For matches already tracked — fire alert when they enter the window
         for mid, state in list(self._pending.items()):
-            if state['alerted']:
+            if state.get('alerted') or state.get('result_checked'):
                 continue
             secs_to_kick = state['kickoff'] - now
-            if 0 < secs_to_kick <= config.ALERT_BEFORE_KICKOFF_SECS:
+            if secs_to_kick < 0:
+                # Missed the window — still fire once
+                self._fire_alert(
+                    mid, state['pred'],
+                    state['team1_name'], state['team2_name'],
+                    state['kickoff'], 0,
+                )
+            elif secs_to_kick <= config.ALERT_BEFORE_KICKOFF_SECS:
                 self._fire_alert(
                     mid, state['pred'],
                     state['team1_name'], state['team2_name'],
