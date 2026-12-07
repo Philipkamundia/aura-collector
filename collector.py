@@ -510,7 +510,9 @@ class Engine:
         for m in self._monitors.values():
             m.cancel()
         self.db.close()
-        sys.exit(0)
+        # Only exit if running standalone (not under main.py)
+        if threading.current_thread().name == "MainThread":
+            sys.exit(0)
 
     def run(self):
         logger.info("=" * 60)

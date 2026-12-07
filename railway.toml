@@ -2,5 +2,5 @@
 builder = "nixpacks"
 
 [deploy]
-startCommand = "python collector.py"
+startCommand = "python main.py"
 restartPolicyType = "always"
