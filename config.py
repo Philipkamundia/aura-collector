@@ -45,3 +45,16 @@ MAX_PREMATCH_WAIT_MINUTES = 5
 # ── Logging ───────────────────────────────────────────────────────────────────
 LOG_LEVEL  = os.environ.get("LOG_LEVEL", "INFO")
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
+
+# ── Telegram ──────────────────────────────────────────────────────────────
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID   = os.environ.get("TELEGRAM_CHAT_ID", "")
+
+# ── Prediction engine ─────────────────────────────────────────────────────
+# How many seconds before kickoff to send the alert
+ALERT_BEFORE_KICKOFF_SECS = int(os.environ.get("ALERT_BEFORE_KICKOFF_SECS", "60"))
+
+# Safety margin around iteration boundary — suppress alerts for matches
+# whose kickoff falls within this many seconds of the iteration's first match.
+# The iteration counter can still be in transition right at the boundary.
+ITER_BOUNDARY_SAFETY_SECS = int(os.environ.get("ITER_BOUNDARY_SAFETY_SECS", "300"))
