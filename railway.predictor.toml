@@ -2,5 +2,5 @@
 builder = "nixpacks"
 
 [deploy]
-startCommand = "python predictor.py"
+startCommand = "python locked_engine.py"
 restartPolicyType = "always"
