@@ -316,16 +316,22 @@ def format_result(league, t1, t2, t1s, t2s, predictions, iteration):
 
 
 def format_break_warning(iteration, league, breaks):
+    # `breaks` has one entry per broken MARKET; group them so each pair counts once.
+    by_pair = {}
+    for t1, t2, dim, pred, actual in breaks:
+        by_pair.setdefault((t1, t2), []).append((dim, pred, actual))
     lines = [
         "🚨 <b>BREAK ALERT — POSSIBLE RESEED</b>",
         "",
         f"🔁 Iteration {iteration}  |  League: {_h(league)}",
-        f"⚠️  {len(breaks)} locked pairs broke simultaneously",
+        f"⚠️  {len(by_pair)} locked pairs broke simultaneously",
         "",
         "Pairs that broke:",
     ]
-    for t1, t2, dim, pred, actual in breaks[:8]:
-        lines.append(f"  ❌ {_h(t1)} vs {_h(t2)}  |  {dim}: pred={pred} actual={actual}")
+    for (t1, t2), items in list(by_pair.items())[:8]:
+        dim, pred, actual = items[0]
+        more = f"  (+{len(items) - 1} more markets)" if len(items) > 1 else ""
+        lines.append(f"  ❌ {_h(t1)} vs {_h(t2)}  |  {dim}: pred={pred} actual={actual}{more}")
     lines += [
         "",
         "⛔ Recommend pausing until 4 new iterations collected.",
@@ -449,6 +455,7 @@ class LockedEngine:
             if not kickoff or t1_id == t2_id:
                 continue
 
+            is_prematch = status in ("Pre-match bets", "Pre-game betting", "")
             if not is_prematch:
                 # Log if it's a locked pair being skipped
                 info_check = self.cache.get(league, t1_id, t2_id)
@@ -661,11 +668,12 @@ class LockedEngine:
 
         # Break detection
         for (lg, it), breaks in iter_breaks.items():
-            if len(breaks) >= 3:
+            broken_pairs = {(b[0], b[1]) for b in breaks}
+            if len(broken_pairs) >= 3:
                 warn = format_break_warning(it, lg, breaks)
                 send_telegram(warn)
                 logger.warning(
-                    f"🚨 BREAK ALERT: {len(breaks)} pairs broke "
+                    f"🚨 BREAK ALERT: {len(broken_pairs)} pairs broke "
                     f"in [{lg}] iter={it}"
                 )
 

@@ -258,18 +258,6 @@ def weekly_report() -> str:
         lines.append("")
         lines.append("🧠 <b>Phase map growth this week:</b>")
 
-        cur_rows = _db_query("""
-            SELECT
-                TRIM(REPLACE(REPLACE(league,'FC 26.',''),' Championship','')) AS lg,
-                COUNT(DISTINCT team1_id||'-'||team2_id||'-'||
-                      (iteration - (SELECT MIN(i2.iteration) FROM matches i2
-                       WHERE i2.league=matches.league)::text)::text) AS pairs_mapped
-            FROM matches
-            WHERE status=1
-              AND league NOT LIKE '%%Italy%%'
-              AND league NOT LIKE '%%Simulation%%'
-            GROUP BY lg
-        """)
         # Simpler: total unique (pair,phase) entries
         pair_rows = _db_query("""
             SELECT

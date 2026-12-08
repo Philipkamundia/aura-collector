@@ -322,6 +322,17 @@ class MatchMonitor:
         self.db       = db
         self.shutdown = shutdown
         self._timer: threading.Timer | None = None
+        self._polling = False          # True while a poll is executing
+        self._crashes = 0              # consecutive poll crashes
+        self._finish_failures = 0      # consecutive failed finish_match writes
+
+    @property
+    def is_dead(self) -> bool:
+        """True once the timer chain has ended (finished, skipped, or crashed)."""
+        if self._polling:
+            return False
+        t = self._timer
+        return t is None or not t.is_alive()
 
     def start(self):
         self._schedule()
@@ -339,6 +350,22 @@ class MatchMonitor:
         self._timer.start()
 
     def _poll(self):
+        """Timer callback. An exception must never end the polling chain silently."""
+        self._polling = True
+        try:
+            self._poll_once()
+            self._crashes = 0
+        except Exception as e:
+            self._crashes += 1
+            logger.error(
+                f"[{self.match_id}] poll crashed ({self._crashes}x): {e} — retrying.",
+                exc_info=(self._crashes == 1),
+            )
+            self._schedule()
+        finally:
+            self._polling = False
+
+    def _poll_once(self):
         if self.shutdown.is_set():
             return
 
@@ -465,8 +492,16 @@ class MatchMonitor:
             # Pass the authoritative scores from the API so finish_match
             # can set result correctly even if goals were missed mid-game.
             # Also pass elapsed seconds (SC.TS) so we know actual game duration.
-            self.db.finish_match(self.match_id, t1_score, t2_score, elapsed)
-            return   # do not reschedule
+            if self.db.finish_match(self.match_id, t1_score, t2_score, elapsed):
+                return   # finished — do not reschedule
+            # Write failed (e.g. transient DB error): retry a few times
+            self._finish_failures += 1
+            if self._finish_failures < 5:
+                logger.warning(f"[{self.match_id}] finish_match failed — retrying.")
+                self._schedule()
+            else:
+                logger.error(f"[{self.match_id}] finish_match failed 5x — giving up.")
+            return
 
         # ── Log progress ─────────────────────────────────────────────────────
         row = self.db.get_match(self.match_id) or {}
@@ -567,13 +602,15 @@ class Engine:
 
     def _cleanup(self):
         """Remove monitors whose timers have stopped (match finished)."""
-        done = [
-            mid for mid, m in self._monitors.items()
-            if m._timer is None or not m._timer.is_alive()
-        ]
+        done = [mid for mid, m in self._monitors.items() if m.is_dead]
         for mid in done:
-            if self.db.is_finished(mid):
-                del self._monitors[mid]
+            if not self.db.is_finished(mid):
+                logger.warning(
+                    f"[{mid}] monitor ended before match finished — "
+                    f"will restart on next scan."
+                )
+            # Always drop dead monitors, otherwise _scan() skips this match forever.
+            del self._monitors[mid]
         if done:
             logger.debug(f"Cleaned up {len(done)} finished monitors.")
 
