@@ -359,16 +359,41 @@ class LockedEngine:
         logger.info("=" * 60)
         self.cache.rebuild()
         self._send_startup()
+        self._last_iter_snapshot = self._current_iter_signature()
 
         while not self.shutdown.is_set():
             try:
-                if self.cache.needs_rebuild():
+                # Rebuild whenever a new iteration is detected or time threshold
+                sig = self._current_iter_signature()
+                if sig != self._last_iter_snapshot:
+                    logger.info("New iteration detected — rebuilding locked pair cache")
+                    self.cache.rebuild()
+                    self._last_iter_snapshot = sig
+                elif self.cache.needs_rebuild():
                     self.cache.rebuild()
                 self._scan()
                 self._check_results()
             except Exception as e:
                 logger.error(f"Engine error: {e}", exc_info=True)
             self.shutdown.wait(timeout=config.SCAN_INTERVAL)
+
+    def _current_iter_signature(self) -> str:
+        """Return a string representing the current max iteration per league."""
+        try:
+            rows = db_query("""
+                SELECT
+                    TRIM(REPLACE(REPLACE(league,'FC 26.',''),' Championship','')) AS lg,
+                    MAX(iteration) AS cur_iter
+                FROM matches
+                WHERE league NOT LIKE '%%Italy%%'
+                  AND league NOT LIKE '%%Simulation%%'
+                  AND status = 1
+                GROUP BY lg
+                ORDER BY lg
+            """)
+            return "|".join(f"{r['lg']}:{r['cur_iter']}" for r in rows)
+        except Exception:
+            return ""
 
     # ── startup summary ───────────────────────────────────────────────────────
 
@@ -402,8 +427,6 @@ class LockedEngine:
             return
 
         now = int(time.time())
-        fc26_entries = [e for e in data["Value"] if "FC 26" in e.get("L", "")]
-        logger.info(f"_scan: {len(data['Value'])} total entries, {len(fc26_entries)} FC26")
 
         for entry in data["Value"]:
             match_id = entry.get("I")
@@ -426,15 +449,8 @@ class LockedEngine:
             if not kickoff or t1_id == t2_id:
                 continue
 
-            is_prematch = status in ("Pre-match bets", "Pre-game betting", "")
-            if kickoff and kickoff > now - 60:
-                logger.info(
-                    f"  entry: [{norm(league)}] {t1_name} vs {t2_name} "
-                    f"status='{status}' kick_secs={kickoff-now} prematch={is_prematch} "
-                    f"t1={t1_id} t2={t2_id}"
-                )
             if not is_prematch:
-                # Log if it's a locked pair that we're skipping due to status
+                # Log if it's a locked pair being skipped
                 info_check = self.cache.get(league, t1_id, t2_id)
                 if info_check and abs(kickoff - now) < 600:
                     logger.info(
