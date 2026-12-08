@@ -52,7 +52,7 @@ TELEGRAM_CHAT_ID   = os.environ.get("TELEGRAM_CHAT_ID", "")
 
 # ── Prediction engine ─────────────────────────────────────────────────────
 # How many seconds before kickoff to send the alert
-ALERT_BEFORE_KICKOFF_SECS = int(os.environ.get("ALERT_BEFORE_KICKOFF_SECS", "60"))
+ALERT_BEFORE_KICKOFF_SECS = int(os.environ.get("ALERT_BEFORE_KICKOFF_SECS", "300"))
 
 # Safety margin around iteration boundary — suppress alerts for matches
 # whose kickoff falls within this many seconds of the iteration's first match.

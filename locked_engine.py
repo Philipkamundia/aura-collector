@@ -428,7 +428,7 @@ class LockedEngine:
                 continue
 
             secs = kickoff - now
-            if secs < 0 or secs > 7200:
+            if secs < -60 or secs > 7200:
                 continue
 
             # Check if this pair has locked dimensions
@@ -454,7 +454,6 @@ class LockedEngine:
                         'kickoff':   kickoff,
                     }
                 continue
-
             # Already alerted?
             alerted_dims = self._alerted.get(match_id, set())
             new_dims = set(info['dims'].keys()) - alerted_dims
