@@ -345,8 +345,9 @@ class LockedEngine:
         self._pending_meta = {}  # match_id → {league, t1, t2, iteration}
         self._iter_breaks = defaultdict(list)  # (league, iter) → break list
 
-        signal.signal(signal.SIGINT,  self._stop)
-        signal.signal(signal.SIGTERM, self._stop)
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGINT,  self._stop)
+            signal.signal(signal.SIGTERM, self._stop)
 
     def _stop(self, *_):
         logger.info("Shutting down.")

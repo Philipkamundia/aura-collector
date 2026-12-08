@@ -52,13 +52,13 @@ def run_collector():
 
 
 def run_predictor():
-    """Runs the prediction engine. Restarts on any unhandled exception."""
-    from predictor import PredictionEngine
+    """Runs the locked prediction engine. Restarts on any unhandled exception."""
+    from locked_engine import LockedEngine
     backoff = RESTART_DELAY
     while True:
         try:
-            logger.info("[PREDICTOR] Starting…")
-            engine = PredictionEngine()
+            logger.info("[PREDICTOR] Starting locked engine…")
+            engine = LockedEngine()
             engine.run()
             backoff = RESTART_DELAY
         except SystemExit:
