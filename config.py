@@ -26,7 +26,7 @@ GAMES_COUNT = 40
 
 # ── Polling intervals ──────────────────────────────────────────────────��──────
 POLL_INTERVAL  = 5.0    # seconds between per-match polls
-SCAN_INTERVAL  = 30     # seconds between full game-list scans
+SCAN_INTERVAL  = 5      # seconds between full game-list scans (locked engine needs fast scan)
 
 # ── League filtering ──────────────────────────────────────────────────────────
 # Standard 11v11 FIFA only — drop high-scoring unpredictable formats

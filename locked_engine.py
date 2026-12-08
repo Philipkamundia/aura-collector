@@ -398,9 +398,12 @@ class LockedEngine:
     def _scan(self):
         data = api_get(feed_url())
         if not data or "Value" not in data:
+            logger.debug("_scan: no data from feed")
             return
 
         now = int(time.time())
+        fc26_entries = [e for e in data["Value"] if "FC 26" in e.get("L", "")]
+        logger.info(f"_scan: {len(data['Value'])} total entries, {len(fc26_entries)} FC26")
 
         for entry in data["Value"]:
             match_id = entry.get("I")
@@ -424,6 +427,12 @@ class LockedEngine:
                 continue
 
             is_prematch = status in ("Pre-match bets", "Pre-game betting", "")
+            if kickoff and kickoff > now - 60:
+                logger.info(
+                    f"  entry: [{norm(league)}] {t1_name} vs {t2_name} "
+                    f"status='{status}' kick_secs={kickoff-now} prematch={is_prematch} "
+                    f"t1={t1_id} t2={t2_id}"
+                )
             if not is_prematch:
                 # Log if it's a locked pair that we're skipping due to status
                 info_check = self.cache.get(league, t1_id, t2_id)
