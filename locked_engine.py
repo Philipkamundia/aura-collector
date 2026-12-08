@@ -425,6 +425,13 @@ class LockedEngine:
 
             is_prematch = status in ("Pre-match bets", "Pre-game betting", "")
             if not is_prematch:
+                # Log if it's a locked pair that we're skipping due to status
+                info_check = self.cache.get(league, t1_id, t2_id)
+                if info_check and abs(kickoff - now) < 600:
+                    logger.info(
+                        f"LOCKED SKIPPED (not prematch): [{norm(league)}] "
+                        f"{t1_name} vs {t2_name} status='{status}' secs={kickoff-now}"
+                    )
                 continue
 
             secs = kickoff - now
@@ -435,6 +442,11 @@ class LockedEngine:
             info = self.cache.get(league, t1_id, t2_id)
             if not info:
                 continue
+
+            logger.info(
+                f"LOCKED FEED HIT: [{norm(league)}] {t1_name} vs {t2_name} "
+                f"secs={secs} dims={len(info['dims'])}"
+            )
 
             # Resolve iteration
             iteration = resolve_iteration(match_id)
