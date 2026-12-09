@@ -101,8 +101,9 @@ PREMATCH_STATUSES = ("Pre-match bets", "Pre-game betting", "")
 # canonical orientation. These maps undo that rewrite for the live fixture.
 FLIP_RESULT = {"H": "A", "A": "H", "D": "D"}
 FLIP_FIRST_GOAL = {"T1": "T2", "T2": "T1"}
-# The correct-score market buckets 3-0 with 3-1+, so only the symmetric labels
-# can be renamed; the rest simply stop being priced (odds_cs is dropped).
+# Exact score is refused as unpriceable (odds_cs is the HT/FT 9-way), so this map
+# only decides whether a locked scoreline is still expressible when the fixture
+# arrives swapped: 3-0 shares its bucket with 3-1+, so those stop at the flip.
 FLIP_SCORE = {"1-0": "0-1", "0-1": "1-0", "2-0": "0-2", "0-2": "2-0",
               "2-1": "1-2", "1-2": "2-1"}
 FLIP_DIM = {"T1 clean": "T2 clean", "T2 clean": "T1 clean",
@@ -148,10 +149,13 @@ def canon(row, lo_id: int) -> dict:
         out['first_goal_team'] = 3 - row['first_goal_team']
     for a, b in (("odds_home", "odds_away"),
                  ("implied_home", "implied_away"),
-                 ("odds_fg_team1", "odds_fg_team2")):
+                 ("odds_win_nil_1", "odds_win_nil_2")):
         out[a], out[b] = row.get(b), row.get(a)
-    # Correct-score buckets are not symmetric, and the totals lines are quoted
-    # against the match rather than a team, so only cs needs dropping.
+    # odds_fg_team1/team2 is the both-teams-score market, so it is symmetric and
+    # must NOT be transposed — swapping it files "yes" as "no" on half the
+    # flipped fixtures. odds_no_goal is likewise side-free. Correct-score buckets
+    # are not symmetric, and the totals lines are quoted against the match
+    # rather than a team, so only cs needs dropping.
     out['odds_cs'] = "{}"
     return out
 
@@ -357,7 +361,8 @@ ROW_COLUMNS = """
     odds_home, odds_draw, odds_away,
     implied_home, implied_draw, implied_away,
     odds_total_lines, odds_btts_yes, odds_btts_no,
-    odds_fg_team1, odds_fg_team2, odds_cs
+    odds_fg_team1, odds_fg_team2, odds_cs,
+    odds_win_nil_1, odds_win_nil_2, odds_no_goal
 """
 
 
@@ -972,7 +977,13 @@ class LockedEngine:
         flipped = meta['t1_id'] != info['lo']
 
         graded = []
+        refused = []
         for dim_name in sorted(info['dims']):
+            if dim_name in pricing.REFUSED_DIMS:
+                # Counted in the history, never alerted: the columns that would
+                # price it quote a different event (see pricing.outcome_price).
+                refused.append(dim_name)
+                continue
             d = info['dims'][dim_name]
             value = d['value']
             if flipped:
@@ -1006,8 +1017,9 @@ class LockedEngine:
             })
 
         if not graded:
-            logger.info(f"[{match_id}] every locked dimension was unexpressible "
-                        f"in this orientation — no alert")
+            extra = " (refused: %s)" % ", ".join(sorted(refused)) if refused else ""
+            logger.info(f"[{match_id}] no locked dimension was alertable"
+                        f"{extra} — no alert")
             self._alerted[match_id] = set()
             return
 

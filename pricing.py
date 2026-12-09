@@ -21,10 +21,9 @@ DIM_TYPE = {
     "O/U 2.5":     "total",
     "O/U 3.5":     "total",
     "O/U 4.5":     "total",
-    "BTTS":        "btts",
-    "Exact score": "cs",
+    "BTTS":        "both_score",
+    "First goal":  "first_scorer",
     "Total goals": "exact_total",
-    "First goal":  "first_goal",
 }
 
 LINE_FOR_OU = {
@@ -33,6 +32,11 @@ LINE_FOR_OU = {
     "O/U 3.5": 3.5,
     "O/U 4.5": 4.5,
 }
+
+# Dimensions that are counted in the history but never alerted or graded, because
+# no stored column prices the event they name (see outcome_price's "Exact score"
+# branch). The engine skips these before grading.
+REFUSED_DIMS = ("Exact score",)
 
 
 def _num(v):
@@ -66,32 +70,24 @@ def _lines(row):
     return out
 
 
-def _cs_map(row):
-    raw = row.get("odds_cs")
-    if raw is None:
-        return {}
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except ValueError:
-            return {}
-    return {k: _num(v) for k, v in (raw or {}).items() if _num(v)}
-
-
-PRICE_FIELDS = ("odds_home", "odds_draw", "odds_away", "odds_btts_yes",
-                "odds_btts_no", "odds_fg_team1", "odds_fg_team2")
+# Columns that price something. odds_btts_yes/no (a placeholder), odds_cs (the
+# HT/FT 9-way, which prices no dimension here) and odds_win_nil_2 / odds_no_goal
+# (implied by the other two legs) are deliberately absent.
+PRICE_FIELDS = ("odds_home", "odds_draw", "odds_away",
+                "odds_fg_team1", "odds_win_nil_1")
 
 
 def has_price(row) -> bool:
     """
-    True when a parsed payload or stored row carries at least one usable quote.
-    A row with empty JSON placeholders is not priced.
+    True when a parsed payload or stored row carries at least one quote that
+    prices a dimension. A row with empty JSON placeholders is not priced, and
+    neither is one whose only numbers are the columns outcome_price refuses.
     """
     if not row:
         return False
     if any(_num(row.get(k)) for k in PRICE_FIELDS):
         return True
-    return bool(_lines(row) or _cs_map(row))
+    return bool(_lines(row))
 
 
 def _devig(prices):
@@ -153,29 +149,36 @@ def outcome_price(row, dim, value):
         return pair[idx], probs[idx], "total"
 
     if dim == "BTTS":
-        probs = _devig([row.get("odds_btts_yes"), row.get("odds_btts_no")])
+        # Not odds_btts_yes/no — those are a constant 1.92/1.92 placeholder
+        # (implied-sum cv 0.0002). G=19 is the both-teams-score market, and it is
+        # team-symmetric, so leg 1 is always "yes": 61.40% priced vs 60.62%
+        # actual over 5,925 pre-match fixtures.
+        probs = _devig([row.get("odds_fg_team1"), row.get("odds_fg_team2")])
         idx = 0 if value == "Y" else 1
-        odds = row.get("odds_btts_yes") if value == "Y" else row.get("odds_btts_no")
-        return _num(odds), (probs[idx] if probs else None), "btts"
+        odds = row.get("odds_fg_team1") if value == "Y" else row.get("odds_fg_team2")
+        if not probs:
+            return None, None, "both_score:not_captured"
+        return _num(odds), probs[idx], "both_score"
 
     if dim == "First goal":
-        # A 0-0 result leaves this market unresolvable, so the quoted pair is a
-        # conditional price. Labelled so callers do not treat it as absolute.
-        probs = _devig([row.get("odds_fg_team1"), row.get("odds_fg_team2")])
+        # Not odds_fg_team1/team2 — those do not order the two teams by anything,
+        # they price both-teams-score. G=20 is the first-scorer triple, quoted
+        # absolutely: leg 3 is "no goal in the match", which is exactly how a
+        # first-scorer bet settles, so no goalless renormalisation is wanted.
+        probs = _devig([row.get("odds_win_nil_1"), row.get("odds_win_nil_2"),
+                        row.get("odds_no_goal")])
         idx = 0 if value == "T1" else 1
-        odds = row.get("odds_fg_team1") if value == "T1" else row.get("odds_fg_team2")
-        return _num(odds), (probs[idx] if probs else None), "first_goal_conditional"
+        odds = row.get("odds_win_nil_1") if value == "T1" else row.get("odds_win_nil_2")
+        if not probs:
+            return None, None, "first_scorer:not_captured"
+        return _num(odds), probs[idx], "first_scorer"
 
+    # Refused outright, unlike the two above: odds_cs holds the HT/FT 9-way
+    # (G=11), not scoreline buckets, and the label map is a bijection onto that
+    # wrong event so it never reports missing. No correct-score market is
+    # captured anywhere in the payload, so there is nothing to repoint at.
     if dim == "Exact score":
-        cs = _cs_map(row)
-        odds = cs.get(str(value))
-        if odds is None:
-            return None, None, "cs:not_offered"
-        # The book publishes nine buckets covering every 11v11 scoreline, so
-        # devigging across the bucket set is exact except for the merged "3-1+".
-        probs = _devig(list(cs.values()))
-        idx = list(cs.keys()).index(str(value)) if str(value) in cs else None
-        return odds, (probs[idx] if probs and idx is not None else None), "cs"
+        return None, None, "cs:column_prices_htft"
 
     if dim == "Total goals":
         # P(exactly k) = P(over k-0.5) - P(over k+0.5). Needs both lines; the
@@ -256,6 +259,12 @@ def run_probability(rows, dim):
 # Market payload parsing (shared by the collector and the alert engine)
 # ─────────────────────────────────────────────────────────────────────────────
 
+# Keys used inside the stored odds_cs JSON. These labels are known to be wrong:
+# _audit/market_identify.py decoded G=11 as the HT/FT 9-way, not scoreline
+# buckets, so T15 is really "AA", T16 "DH", T17 "DA", T18 "HH", T19 "DD",
+# T20 "HD", T21 "AD", T22 "HA", T23 "AH". The scoreline names are kept so the
+# rows already in the DB stay internally consistent with the rows that follow;
+# nothing prices off this column (see outcome_price's "Exact score" branch).
 CS_T_LABELS = {
     15: "1-0", 16: "2-0", 17: "3-0",
     18: "0-1", 19: "1-1", 20: "0-2",
@@ -271,18 +280,47 @@ def parse_odds(ge: list, allow_locked: bool = False) -> dict:
     """
     Extract every market we store from a grouped-events (GE) list.
 
-    Markets decoded:
-      G=1    1X2            T=1 home, T=2 draw, T=3 away
-      G=2    Asian handicap T=7 home, T=8 away (CE=1 = main line)
-      G=5    HT result      T=184 home, T=185 draw, T=186 away, T=187 no goal
-      G=11   Correct score  (see CS_T_LABELS)
-      G=14   BTTS           T=182 yes, T=183 no
-      G=17   Total goals    T=9 over, T=10 under — all lines + main flat
-      G=18   HT/FT          T=188 HH, T=189 DD, T=190 AA
-      G=19   First goal     T=180 team1, T=181 team2
-      G=20   Win to nil     T=388 team1 P=1, T=389 team2 P=1, T=390 0-0 P=1
-      G=43   Score first    T=504 team1, T=505 team2
-      G=44   HT draw        T=506 yes, T=507 no
+    Group ids carry no names in the payload, so each one below was identified
+    from behaviour: block sums, then which candidate outcome family the devigged
+    prices actually predict (_audit/market_identify.py), cross-checked against
+    hard identities (_audit/identity_audit.py) and the stored lines
+    (_audit/lines_markets.py). Where a column name disagrees with the decode,
+    the decode wins:
+      G=1  FT 1X2 (T=1/2/3 home/draw/away) — confirmed, info +0.075 nats over
+           the runner-up labelling, overround 1.087
+      G=2  Asian handicap (T=7/8, CE=1 = main line). No outcome family beats
+           its base rate on these legs, which is what an AH should do when
+           tested as a straight winner market; the line itself is real.
+      G=5  NOT a half-time 1X2. Four legs, but two disjoint 2-leg markets:
+           T=184+185 price "team 1 scores at any time" (78.98% vs 77.94%
+           actual, z -1.85) and T=186+187 "team 2 scores" (78.82 vs 79.78,
+           z +1.71). The full 4-leg sum is 2.152, which is two markets.
+      G=11 half-time/full-time 9-way, NOT correct score. T=15 AA, 16 DH,
+           17 DA, 18 HH, 19 DD, 20 HD, 21 AD, 22 HA, 23 AH (first letter =
+           HT leader, second = FT result). Chosen over every other 9-cell
+           labelling by +0.075 nats; stored under the old scoreline keys,
+           see CS_T_LABELS.
+      G=14 NOT BTTS. A placeholder: constant 1.92/1.92, implied-sum cv 0.0002,
+           zero information about anything.
+      G=17 Total goals (T=9 over, T=10 under) on the stored line — every line
+           1.5..5.5 plus the main flat, and the flat row is identical to the
+           matching ladder entry, so the whole goal CDF is captured.
+      G=18 UNIDENTIFIED. Overround 1.088, means of 35/24/40% that look like FT
+           1X2, but the per-fixture home probability is uncorrelated with
+           G=1's (r = 0.083), so it is not a re-quote of the same event.
+           Nothing prices off these columns.
+      G=19 NOT first goal. Prices "both teams score": T=180 yes (61.40% priced
+           vs 61.22% actual, z -0.28), T=181 no.
+      G=20 NOT win to nil. Prices who scores first, absolutely: T=388 team 1
+           (48.65 vs 48.55), T=389 team 2 (47.52 vs 47.63), T=390 no goal
+           (3.82 vs 3.82) — a complete triple, so no goalless correction.
+      G=43 best fit is "team 1 scores in the 2nd half" (54.63 vs 56.64,
+           z +3.09); weakly identified, nothing prices off it.
+      G=44 best fit is "team 2 scores by half-time" (53.62 vs 52.34, z -1.98)
+           rather than an HT-draw market; weakly identified, unused.
+
+    A cell's z above only means anything if its label is right, which is why
+    unconfirmed groups are priced as nothing at all.
 
     allow_locked=False (pre-match capture) refuses suspended quotes, because a
     price taken after kickoff is an in-play price and would poison the
