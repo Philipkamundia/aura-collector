@@ -5,12 +5,40 @@
 
 import os
 
+
+def _load_dotenv(path: str):
+    """
+    Local runs read .env; a real environment variable always wins, so deployed
+    secrets can never be overwritten by a stray file. Without this an unset
+    DATABASE_URL makes psycopg2 connect to localhost and the failure reads like
+    a network problem rather than a missing configuration value.
+    """
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, val = line.split("=", 1)
+                os.environ.setdefault(key.strip(),
+                                      val.strip().strip('"').strip("'"))
+    except FileNotFoundError:
+        pass
+
+
+_load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+
 # ── Database ──────────────────────────────────────────────────────────────────
 # Set DATABASE_URL in your environment (Railway / .env)
 # Format: postgresql://user:password@host:port/dbname
 # Supabase example:
 #   postgresql://postgres.[ref]:[password]@aws-0-[region].pooler.supabase.com:6543/postgres
 DATABASE_URL = os.environ.get("DATABASE_URL", "")
+
+# The Supabase transaction pooler drops connections without warning. Readers
+# keep one connection and re-establish it when a query fails.
+DB_CONNECT_TIMEOUT = int(os.environ.get("DB_CONNECT_TIMEOUT", "10"))
+DB_QUERY_RETRIES   = int(os.environ.get("DB_QUERY_RETRIES", "3"))
 
 # ── API ───────────────────────────────────────────────────────────────────────
 API_BASE_URL = "https://1x-bet.mobi"
@@ -24,12 +52,20 @@ COUNTRY_ID = 169
 PARTNER_ID = 36
 GAMES_COUNT = 40
 
-# ── Polling intervals ──────────────────────────────────────────────────��──────
+# ── Polling intervals ─────────────────────────────────────────────────────────
 POLL_INTERVAL  = 5.0    # seconds between per-match polls
-SCAN_INTERVAL  = 5      # seconds between full game-list scans (locked engine needs fast scan)
+SCAN_INTERVAL  = 5      # seconds between full game-list scans
+
+# Pre-match entries are watched from at most this far ahead of kickoff.
+# SC.TS holds real seconds-to-kickoff before the match starts and the feed
+# lists fixtures about 70 minutes ahead, so a 20 minute watch window cannot
+# miss one — while a wide window burns hundreds of pointless 5-second polls
+# on matches that have not begun.
+MAX_PREMATCH_WAIT_MINUTES = int(os.environ.get("MAX_PREMATCH_WAIT_MINUTES", "20"))
 
 # ── League filtering ──────────────────────────────────────────────────────────
-# Standard 11v11 FIFA only — drop high-scoring unpredictable formats
+# Standard 11v11 FIFA only — drop high-scoring unpredictable formats.
+# These are excluded from COLLECTION because they are a different game.
 EXCLUDED_LEAGUE_TERMS = [
     "Rush",
     "3x3",
@@ -40,13 +76,60 @@ EXCLUDED_LEAGUE_TERMS = [
     "Penalty",
 ]
 
-MAX_PREMATCH_WAIT_MINUTES = 5
+# Leagues that are still collected but withheld from analysis and alerts.
+# Previously the locked-pair SQL excluded Italy while the feed scan did not,
+# so every Italy fixture was fetched, matched against nothing and dropped.
+# Collection stays broad (data is the asset); analysis is narrow.
+ANALYSIS_BLOCKED_LEAGUE_TERMS = [
+    "Italy",
+    "Simulation",
+]
+
+
+def is_collectable(league: str) -> bool:
+    """False for game formats that are not 11v11 FIFA."""
+    if not league:
+        return False
+    return not any(t in league for t in EXCLUDED_LEAGUE_TERMS)
+
+
+def is_analysable(league: str) -> bool:
+    """False for formats and leagues that must never drive a prediction."""
+    if not is_collectable(league):
+        return False
+    return not any(t in league for t in ANALYSIS_BLOCKED_LEAGUE_TERMS)
+
+
+# ── Match clock ───────────────────────────────────────────────────────────────
+# SC.CP is the period for a match that is actually in play, but it is null
+# pre-match, at half time and on a finished row, so the game clock stays as the
+# fallback. Every finished match ends at exactly SC.TS = 5400.
+GAME_LENGTH_SECS  = int(os.environ.get("GAME_LENGTH_SECS", "5400"))
+HALF_LENGTH_SECS  = int(os.environ.get("HALF_LENGTH_SECS", "2700"))
+
+# ── Keepalive / reconciliation ────────────────────────────────────────────────
+# A monitor otherwise writes only on goals and odd locks, so staleness could
+# not be told apart from a goalless half.
+TOUCH_SECS       = int(os.environ.get("TOUCH_SECS", "60"))
+# Polls with an empty SC shell before the monitor stops watching a fixture.
+STATELESS_POLLS  = int(os.environ.get("STATELESS_POLLS", "12"))
+# How long a dropped fixture is left un-monitored before it may be retried.
+DROP_COOLDOWN_SECS = int(os.environ.get("DROP_COOLDOWN_SECS", "900"))
+# Only rows with no write for this long are reconciled, and only rows the feed
+# no longer lists at all become unresolved. A full match is ~15 min wall clock,
+# so 30 min without any write and no feed entry means nobody is watching it.
+STALE_ROW_SECS   = int(os.environ.get("STALE_ROW_SECS", "1800"))
+RECONCILE_SECS   = int(os.environ.get("RECONCILE_SECS", "300"))
+# Predictions are judged from finished rows only. Past this much time after
+# kickoff a fixture that still has no finished row will never produce one, so
+# the alert is voided rather than left open and silently lost from the sample.
+RESOLVE_GRACE_SECS = int(os.environ.get("RESOLVE_GRACE_SECS", "2400"))
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 LOG_LEVEL  = os.environ.get("LOG_LEVEL", "INFO")
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"
 
-# ── Telegram ──────────────────────────────────────────────────────────────
+# ── Telegram ─────────────────────────────────────────────────────────────────
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID   = os.environ.get("TELEGRAM_CHAT_ID", "")
 
@@ -54,7 +137,23 @@ TELEGRAM_CHAT_ID   = os.environ.get("TELEGRAM_CHAT_ID", "")
 # How many seconds before kickoff to send the alert
 ALERT_BEFORE_KICKOFF_SECS = int(os.environ.get("ALERT_BEFORE_KICKOFF_SECS", "300"))
 
+# A pair only becomes a candidate once it has this many finished observations.
+MIN_STREAK = int(os.environ.get("MIN_STREAK", "4"))
+
+# Rebuild the locked-pair cache at least this often, and immediately whenever
+# a league advances to a new iteration.
+CACHE_REBUILD_SECS = int(os.environ.get("CACHE_REBUILD_SECS", "1800"))
+
+# Alert grading. A pick is tagged VALUE only when our history-based estimate
+# beats the devigged market price by at least this much, and the bet is still
+# expected to profit after the vig.
+EDGE_THRESHOLD = float(os.environ.get("EDGE_THRESHOLD", "0.05"))
+
 # Safety margin around iteration boundary — suppress alerts for matches
 # whose kickoff falls within this many seconds of the iteration's first match.
 # The iteration counter can still be in transition right at the boundary.
 ITER_BOUNDARY_SAFETY_SECS = int(os.environ.get("ITER_BOUNDARY_SAFETY_SECS", "300"))
+
+# Track state is dropped once a match is this many seconds past kickoff and
+# still unresolved, so a match that vanishes from the feed cannot leak memory.
+STALE_MATCH_SECS = int(os.environ.get("STALE_MATCH_SECS", "14400"))

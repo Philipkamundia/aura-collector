@@ -123,7 +123,12 @@ CREATE TABLE IF NOT EXISTS matches (
     elapsed_seconds  INTEGER     DEFAULT NULL,
 
     -- housekeeping
-    status           SMALLINT    NOT NULL DEFAULT 0,    -- 0=live 1=finished
+    -- status 0 = being watched, 1 = finished (result usable),
+    --            3 = fixture left the feed without a finish frame, so the
+    --            scoreline on the row is a part-game number and must never be
+    --            counted as a result.
+    status           SMALLINT    NOT NULL DEFAULT 0,
+    void_reason      TEXT        DEFAULT NULL,
     created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     last_updated     TIMESTAMPTZ NOT NULL DEFAULT NOW()
 )
@@ -189,6 +194,7 @@ MIGRATIONS = [
     ("odds_fg_team2",    "ALTER TABLE matches ADD COLUMN IF NOT EXISTS odds_fg_team2    NUMERIC(7,4) DEFAULT NULL"),
     ("elapsed_seconds",  "ALTER TABLE matches ADD COLUMN IF NOT EXISTS elapsed_seconds  INTEGER DEFAULT NULL"),
     ("slot_index",       "ALTER TABLE matches ADD COLUMN IF NOT EXISTS slot_index       SMALLINT NOT NULL DEFAULT 0"),
+    ("void_reason",      "ALTER TABLE matches ADD COLUMN IF NOT EXISTS void_reason      TEXT"),
 ]
 
 
@@ -296,23 +302,40 @@ class Database:
         for attempt in range(5):
             try:
                 conn = self._pool.getconn()
+                # A transaction pooler closes idle sockets without warning.
+                # Handing a dead one back to the pool gives every later caller
+                # the same broken socket, so writes fail permanently — which is
+                # how finished matches stayed status=0. Discard and re-open.
+                if conn.closed:
+                    logger.warning("pooled connection is closed — replacing it")
+                    self._pool.putconn(conn, close=True)
+                    conn = None
+                    continue
                 break
             except psycopg2.pool.PoolError:
                 if attempt < 4:
                     time.sleep(0.2 * (attempt + 1))
                 else:
                     raise
+        if conn is None:
+            raise psycopg2.OperationalError(
+                "no usable pooled connection after 5 attempts")
         conn.autocommit = False
         cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
         try:
             yield cur
             conn.commit()
         except Exception:
-            conn.rollback()
+            try:
+                conn.rollback()
+            except Exception:
+                pass
             raise
         finally:
             cur.close()
-            self._pool.putconn(conn)
+            # Returning a socket the server already killed would poison the
+            # pool for every later caller.
+            self._pool.putconn(conn, close=conn.closed)
 
     # ── writes ────────────────────────────────────────────────────────────────
 
@@ -505,7 +528,81 @@ class Database:
             logger.error(f"update_odd_locks({match_id}): {e}")
             return False
 
+    def touch(self, match_id: int) -> bool:
+        """
+        Record that a monitor is still watching this fixture.
+
+        Without it a goalless half is indistinguishable from a row nobody owns
+        any more, because every other write is event-driven.
+        """
+        sql = "UPDATE matches SET last_updated = NOW() WHERE id = %s"
+        try:
+            with self.cursor() as cur:
+                cur.execute(sql, (match_id,))
+            return True
+        except Exception as e:
+            logger.error(f"touch({match_id}): {e}")
+            return False
+
+    def void_match(self, match_id: int, reason: str) -> bool:
+        """
+        Mark a fixture that left the feed without a finish frame.
+
+        status = 3 keeps it out of the finished set — its scoreline is a
+        part-game number, not a result — while leaving the goals we did see
+        available for auditing why the capture missed the end.
+        """
+        sql = """
+        UPDATE matches SET status = 3, void_reason = %s
+        WHERE id = %s AND status = 0
+        """
+        try:
+            with self.cursor() as cur:
+                cur.execute(sql, (reason, match_id))
+                return cur.rowcount > 0
+        except Exception as e:
+            logger.error(f"void_match({match_id}): {e}")
+            return False
+
+    def reactivate(self, match_id: int) -> bool:
+        """Undo a void when the feed starts serving the fixture again."""
+        sql = """
+        UPDATE matches SET status = 0, void_reason = NULL
+        WHERE id = %s AND status = 3
+        """
+        try:
+            with self.cursor() as cur:
+                cur.execute(sql, (match_id,))
+                return cur.rowcount > 0
+        except Exception as e:
+            logger.error(f"reactivate({match_id}): {e}")
+            return False
+
     # ── reads ─────────────────────────────────────────────────────────────────
+
+    def open_rows(self, older_than_secs: int = 0) -> list:
+        """
+        Rows still marked live, oldest write first.
+
+        `age` is seconds since the last write, so a row only looks stale here
+        if no monitor touched it either — which is the case reconcile_open_rows
+        is meant to find.
+        """
+        sql = """
+        SELECT id, team1_score, team2_score, status,
+               EXTRACT(EPOCH FROM (NOW() - last_updated))::int AS age
+        FROM matches
+        WHERE status = 0
+          AND EXTRACT(EPOCH FROM (NOW() - last_updated)) >= %s
+        ORDER BY age DESC
+        """
+        try:
+            with self.cursor() as cur:
+                cur.execute(sql, (older_than_secs,))
+                return [dict(r) for r in cur.fetchall()]
+        except Exception as e:
+            logger.error(f"open_rows: {e}")
+            return []
 
     def get_match(self, match_id: int) -> dict | None:
         """Return match row as dict or None."""

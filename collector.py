@@ -16,6 +16,7 @@ from functools import lru_cache
 import requests
 
 import config
+import pricing
 from database import Database
 
 logger = logging.getLogger(__name__)
@@ -25,6 +26,19 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 session = requests.Session()
+#
+# Measured against live payloads (see _audit/probe_status.py): before kickoff
+# the phase sits in SC.I ("Pre-game betting") with SC.TS counting *down*; the
+# moment play starts SC.I goes empty and the phase moves to SC.CPS
+# ("1st half"/"2nd half"), with SC.TS counting game-seconds up. The terminal
+# frame is the only one that puts a phrase back in SC.I ("Match finished") and
+# repeats it in SC.CPS as "Game finished". Reading one field alone therefore
+# sees an empty string for every minute of the match itself.
+PREMATCH_STATUSES = ("Pre-match bets", "Pre-game betting")
+LIVE_STATUSES     = ("1st half", "2nd half", "First half", "Second half",
+                     "Half time", "Extra time", "Penalty shootout")
+FINISHED_STATUSES = ("Match finished", "Game finished")
+
 session.headers.update({
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -89,13 +103,36 @@ def url_detail(match_id: int) -> str:
 
 @lru_cache(maxsize=512)
 def _league_ok(league: str) -> bool:
-    return not any(term in league for term in config.EXCLUDED_LEAGUE_TERMS)
+    return config.is_collectable(league)
 
 
-def _game_starts_too_late(status: str, elapsed_seconds: int) -> bool:
-    """True if the game is pre-match and starts too far in the future."""
-    if status in ("Pre-match bets", "Pre-game betting"):
-        return elapsed_seconds > config.MAX_PREMATCH_WAIT_MINUTES * 60
+def read_status(sc: dict) -> str:
+    """The feed's own view of where a fixture is, across both field layouts."""
+    sc = sc or {}
+    return (sc.get("I") or sc.get("CPS") or "").strip()
+
+
+def has_no_state(sc: dict, fs: dict) -> bool:
+    """
+    True when the feed serves a shell: no phase, no clock, no scoreline.
+    That is what a dropped fixture looks like, and no amount of further
+    polling turns it into a finish frame.
+    """
+    sc = sc or {}
+    fs = fs or {}
+    return (not read_status(sc)
+            and sc.get("TS") is None
+            and fs.get("S1") is None and fs.get("S2") is None)
+
+
+def _game_starts_too_late(status: str, sc_clock: int) -> bool:
+    """
+    SC.TS counts *up* once the game is live and counts *down* to kickoff
+    while it is pre-match, so one comparison against the same field is
+    enough — but only because the pre-match branch is the live one.
+    """
+    if status in PREMATCH_STATUSES:
+        return sc_clock > config.MAX_PREMATCH_WAIT_MINUTES * 60
     return False
 
 
@@ -103,7 +140,7 @@ def _game_starts_too_late(status: str, elapsed_seconds: int) -> bool:
 # Data extraction helpers
 # ---------------------------------------------------------------------------
 
-def _parse_scheduler(sc: dict) -> dict:
+def parse_scheduler(sc: dict) -> dict:
     """
     Extract iteration, tourney_id, game_version from SC.S array.
     These are the cycle-detection keys.
@@ -127,186 +164,6 @@ def _parse_scheduler(sc: dict) -> dict:
     return out
 
 
-def _parse_odds(ge: list) -> dict:
-    """
-    Extract all pre-match markets from the GE grouped-events list.
-
-    Markets decoded:
-      G=1    1X2            T=1 home, T=2 draw, T=3 away
-      G=2    Asian handicap T=7 home, T=8 away (CE=1 = main line)
-      G=5    HT result      T=184 home, T=185 draw, T=186 away, T=187 no goal
-      G=8    Double chance  (not stored — derivable from 1X2)
-      G=11   Correct score  T=15 1-0, T=16 2-0, T=17 3-0, T=18 0-1,
-                            T=19 1-1, T=20 0-2, T=21 3-1+, T=22 2-1, T=23 0-0
-      G=14   BTTS           T=182 yes, T=183 no
-      G=15   Team totals    T=11 over, T=12 under (CE=1 = main line)
-      G=17   Total goals    T=9 over, T=10 under — ALL lines stored + main flat
-      G=18   HT/FT          T=188 HH, T=189 DD, T=190 AA
-      G=19   First goal     T=180 team1, T=181 team2
-      G=20   Win to nil     T=388 team1 P=1, T=389 team2 P=1, T=390 0-0 P=1
-      G=43   Score first    T=504 team1, T=505 team2
-      G=44   HT draw        T=506 yes, T=507 no
-      G=62   Indiv totals   T=13 team1 over, T=14 team1 under (CE=1 main line)
-    """
-    import json as _json
-
-    result = {
-        # 1X2
-        "odds_home": None, "odds_draw": None, "odds_away": None,
-        # Totals
-        "odds_total_lines": "[]",   # all lines as JSON
-        "odds_total_line": None, "odds_over": None, "odds_under": None,
-        # Handicap
-        "odds_hcap_line": None, "odds_hcap_home": None, "odds_hcap_away": None,
-        # BTTS
-        "odds_btts_yes": None, "odds_btts_no": None,
-        # HT result
-        "odds_ht_home": None, "odds_ht_draw": None,
-        "odds_ht_away": None, "odds_ht_nogoal": None,
-        # HT/FT
-        "odds_htft_hh": None, "odds_htft_dd": None, "odds_htft_aa": None,
-        # Score first
-        "odds_first_team1": None, "odds_first_team2": None,
-        # HT draw
-        "odds_ht_draw_yes": None, "odds_ht_draw_no": None,
-        # Win to nil / 0-0
-        "odds_win_nil_1": None, "odds_win_nil_2": None, "odds_no_goal": None,
-        # Correct score
-        "odds_cs": "{}",
-        # First goal market
-        "odds_fg_team1": None, "odds_fg_team2": None,
-        # Derived
-        "overround": None,
-        "implied_home": None, "implied_draw": None, "implied_away": None,
-    }
-
-    for group in ge:
-        gid    = group.get("G")
-        events = group.get("E", [])
-        flat   = [e for row in events for e in (row if isinstance(row, list) else [row])]
-        # Only use unlocked odds (B=False → market is open)
-        open_e = [e for e in flat if not e.get("B", False)]
-        if not open_e:
-            continue
-
-        by_t = {e["T"]: e for e in open_e if "T" in e}
-
-        if gid == 1 and result["odds_home"] is None:
-            result["odds_home"] = by_t.get(1, {}).get("C")
-            result["odds_draw"] = by_t.get(2, {}).get("C")
-            result["odds_away"] = by_t.get(3, {}).get("C")
-
-        elif gid == 17 and result["odds_total_line"] is None:
-            # Collect ALL lines
-            over_e  = [e for e in open_e if e.get("T") == 9 and e.get("P") is not None]
-            under_e = [e for e in open_e if e.get("T") == 10 and e.get("P") is not None]
-            over_by_p  = {e["P"]: e["C"] for e in over_e}
-            under_by_p = {e["P"]: e["C"] for e in under_e}
-            all_lines = []
-            for p in sorted(over_by_p):
-                all_lines.append({
-                    "line":  p,
-                    "over":  over_by_p[p],
-                    "under": under_by_p.get(p),
-                })
-            result["odds_total_lines"] = _json.dumps(all_lines)
-            # Main line (CE=1)
-            main = [e for e in open_e if e.get("CE") == 1] or open_e
-            main_by_t = {e["T"]: e for e in main if "T" in e}
-            if 9 in main_by_t and 10 in main_by_t:
-                result["odds_total_line"] = main_by_t[9].get("P")
-                result["odds_over"]       = main_by_t[9].get("C")
-                result["odds_under"]      = main_by_t[10].get("C")
-
-        elif gid == 2 and result["odds_hcap_line"] is None:
-            main = [e for e in open_e if e.get("CE") == 1] or open_e
-            main_by_t = {e["T"]: e for e in main if "T" in e}
-            if 7 in main_by_t and 8 in main_by_t:
-                result["odds_hcap_line"] = main_by_t[7].get("P")
-                result["odds_hcap_home"] = main_by_t[7].get("C")
-                result["odds_hcap_away"] = main_by_t[8].get("C")
-
-        elif gid == 14 and result["odds_btts_yes"] is None:
-            result["odds_btts_yes"] = by_t.get(182, {}).get("C")
-            result["odds_btts_no"]  = by_t.get(183, {}).get("C")
-
-        elif gid == 5 and result["odds_ht_home"] is None:
-            result["odds_ht_home"]   = by_t.get(184, {}).get("C")
-            result["odds_ht_draw"]   = by_t.get(185, {}).get("C")
-            result["odds_ht_away"]   = by_t.get(186, {}).get("C")
-            result["odds_ht_nogoal"] = by_t.get(187, {}).get("C")
-
-        elif gid == 18 and result["odds_htft_hh"] is None:
-            result["odds_htft_hh"] = by_t.get(188, {}).get("C")
-            result["odds_htft_dd"] = by_t.get(189, {}).get("C")
-            result["odds_htft_aa"] = by_t.get(190, {}).get("C")
-
-        elif gid == 43 and result["odds_first_team1"] is None:
-            result["odds_first_team1"] = by_t.get(504, {}).get("C")
-            result["odds_first_team2"] = by_t.get(505, {}).get("C")
-
-        elif gid == 44 and result["odds_ht_draw_yes"] is None:
-            result["odds_ht_draw_yes"] = by_t.get(506, {}).get("C")
-            result["odds_ht_draw_no"]  = by_t.get(507, {}).get("C")
-
-        elif gid == 20 and result["odds_win_nil_1"] is None:
-            # T=388 P=1 = team1 win to nil, T=389 P=1 = team2, T=390 P=1 = 0-0
-            for e in open_e:
-                t = e.get("T")
-                p = e.get("P")
-                if t == 388 and p == 1:
-                    result["odds_win_nil_1"] = e.get("C")
-                elif t == 389 and p == 1:
-                    result["odds_win_nil_2"] = e.get("C")
-                elif t == 390 and p == 1:
-                    result["odds_no_goal"] = e.get("C")
-
-        elif gid == 11 and result["odds_cs"] == "{}":
-            # Correct score: map T -> odds
-            # T=15 1-0, T=16 2-0, T=17 3-0, T=18 0-1, T=19 1-1,
-            # T=20 0-2, T=21 3-1+, T=22 2-1, T=23 0-0
-            cs_labels = {
-                15: "1-0", 16: "2-0", 17: "3-0",
-                18: "0-1", 19: "1-1", 20: "0-2",
-                21: "3-1+", 22: "2-1", 23: "0-0",
-            }
-            cs = {}
-            for t, label in cs_labels.items():
-                if t in by_t:
-                    cs[label] = by_t[t].get("C")
-            result["odds_cs"] = _json.dumps(cs)
-
-        elif gid == 19 and result["odds_fg_team1"] is None:
-            result["odds_fg_team1"] = by_t.get(180, {}).get("C")
-            result["odds_fg_team2"] = by_t.get(181, {}).get("C")
-
-    # Derived: overround and margin-removed implied probabilities
-    h = result["odds_home"]
-    d = result["odds_draw"]
-    a = result["odds_away"]
-    if h and d and a:
-        try:
-            overround = (1/h) + (1/d) + (1/a)
-            result["overround"]    = round(overround, 6)
-            result["implied_home"] = round((1/h) / overround, 6)
-            result["implied_draw"] = round((1/d) / overround, 6)
-            result["implied_away"] = round((1/a) / overround, 6)
-        except ZeroDivisionError:
-            pass
-
-    return result
-
-
-def _count_locks(ge: list) -> int:
-    """Count outcomes with B=True (locked/suspended) across all GE groups."""
-    count = 0
-    for group in ge:
-        for row in group.get("E", []):
-            items = row if isinstance(row, list) else [row]
-            count += sum(1 for e in items if e.get("B", False))
-    return count
-
-
 # ---------------------------------------------------------------------------
 # Per-match monitor
 # ---------------------------------------------------------------------------
@@ -325,6 +182,9 @@ class MatchMonitor:
         self._polling = False          # True while a poll is executing
         self._crashes = 0              # consecutive poll crashes
         self._finish_failures = 0      # consecutive failed finish_match writes
+        self._stateless = 0            # consecutive polls with no feed state
+        self._last_touch = 0.0         # wall clock of the last heartbeat write
+        self.gave_up = False           # feed stopped describing this fixture
 
     @property
     def is_dead(self) -> bool:
@@ -349,6 +209,13 @@ class MatchMonitor:
         self._timer.daemon = True
         self._timer.start()
 
+    def _touch(self):
+        now = time.time()
+        if now - self._last_touch < config.TOUCH_SECS:
+            return
+        self._last_touch = now
+        self.db.touch(self.match_id)
+
     def _poll(self):
         """Timer callback. An exception must never end the polling chain silently."""
         self._polling = True
@@ -370,21 +237,47 @@ class MatchMonitor:
             return
 
         data = api_get(url_detail(self.match_id))
-        if not data or "Value" not in data:
+        if not data:
             logger.warning(f"[{self.match_id}] No data — will retry.")
             self._schedule()
             return
 
-        game = data["Value"]
-        sc   = game.get("SC", {})
-        fs   = sc.get("FS", {})
+        # "Value" is present but null once a fixture leaves the feed, so the
+        # key check alone let an empty game object through to the field reads.
+        game = data.get("Value") or {}
+        sc   = game.get("SC") or {}
+        fs   = sc.get("FS") or {}
 
-        status    = sc.get("I", "")
-        elapsed   = sc.get("TS", 0)
+        status    = read_status(sc)
+        elapsed   = sc.get("TS") or 0
+
+        # A fixture the feed has already dropped answers with an empty shell:
+        # no phase, no clock, no scoreline. SC.TS is null rather than absent,
+        # so continuing past this point used to raise inside the half-time
+        # comparison, the poll was logged as a crash, and the row stayed
+        # status=0 forever — the "live rows untouched for hours" the reporter
+        # counts. Stop watching it; the reconciler decides what it becomes.
+        if not game or has_no_state(sc, fs):
+            self._stateless += 1
+            if self._stateless >= config.STATELESS_POLLS:
+                self.gave_up = True
+                logger.warning(
+                    f"[{self.match_id}] feed carries no state for "
+                    f"{self._stateless} polls — dropping the monitor; the row "
+                    f"stays open for reconcile_open_rows()."
+                )
+                return
+            self._schedule()
+            return
+        self._stateless = 0
+
         t1_score  = fs.get("S1", 0)
         t2_score  = fs.get("S2", 0)
-        half      = game.get("HMH", 1)
-        minute    = math.floor(elapsed / 60) if elapsed else 0
+        # SC.CP is the period (1/2) and SC.TS pauses at 2700 for half time.
+        # The old game.get("HMH", 1) never varied, so all 18,763 stored goals
+        # were tagged as first half.
+        half      = sc.get("CP") or (1 if elapsed <= config.HALF_LENGTH_SECS else 2)
+        minute    = min(math.floor(elapsed / 60), 90) if elapsed else 0
 
         # Drop games that start too far in the future
         if _game_starts_too_late(status, elapsed):
@@ -394,14 +287,14 @@ class MatchMonitor:
             return   # don't reschedule
 
         ge         = game.get("GE", [])
-        lock_count = _count_locks(ge)
+        lock_count = pricing.count_locks(ge)
 
         row = self.db.get_match(self.match_id)
 
         if row is None:
             # ── First visit: create the row ──────────────────────────────────
-            sched = _parse_scheduler(sc)
-            odds  = _parse_odds(ge)
+            sched = parse_scheduler(sc)
+            odds  = pricing.parse_odds(ge)
 
             record = {
                 "id":           self.match_id,
@@ -432,51 +325,50 @@ class MatchMonitor:
         else:
             # ── Subsequent visit ─────────────────────────────────────────────
 
-            # Back-fill odds if we missed them on first contact
-            # (match was already in-play when first seen, odds were closed)
-            if row.get("odds_home") is None:
-                odds = _parse_odds(ge)
+            # A voided row that the feed started serving again was dropped by
+            # a transient gap, not cancelled: collect it like any other.
+            if row.get("status") == 3:
+                self.db.reactivate(self.match_id)
+                logger.warning(f"[{self.match_id}] ♻ feed restored a row that "
+                               f"had been marked unresolved — collecting again")
+
+            # Back-fill only while the match really is pre-match. Writing the
+            # first price seen after kickoff put in-play odds into the
+            # pre-match columns on 7.6% of rows.
+            if row.get("odds_home") is None and status in PREMATCH_STATUSES:
+                odds = pricing.parse_odds(ge)
                 if odds["odds_home"] is not None:
                     self.db.backfill_odds(self.match_id, odds)
                     logger.info(f"[{self.match_id}] ✅ Back-filled odds")
 
-            # Extract live 1X2 odds at this exact moment (G=1)
-            # These are the in-play odds right after the goal — what the
-            # market is offering on match winner at this score/minute.
-            live_1x2 = {}
-            for group in ge:
-                if group.get("G") == 1:
-                    flat = [e for row_ in group.get("E", [])
-                            for e in (row_ if isinstance(row_, list) else [row_])]
-                    open_e = [e for e in flat if not e.get("B", False)]
-                    by_t   = {e["T"]: e for e in open_e if "T" in e}
-                    if by_t:
-                        live_1x2 = {
-                            "lh": by_t.get(1, {}).get("C"),
-                            "ld": by_t.get(2, {}).get("C"),
-                            "la": by_t.get(3, {}).get("C"),
-                        }
-                    break
+            # In-play 1X2 at this instant. A goal suspends the market, so the
+            # old "unlocked only" filter was empty in exactly the frames that
+            # mattered and 99.7% of goals were stored without a price.
+            live_1x2 = pricing.live_1x2(ge)
 
             # Score delta — record each goal with timing + live odds snapshot
-            if t1_score > row["team1_score"]:
-                self.db.record_goal(
-                    self.match_id, {"T": 1, "M": minute, "H": half, **live_1x2}
-                )
+            for team, now_s, was_s in (
+                (1, t1_score, row["team1_score"]),
+                (2, t2_score, row["team2_score"]),
+            ):
+                delta = (now_s or 0) - (was_s or 0)
+                if delta <= 0:
+                    continue
+                scorer = (row["team1_name"] if team == 1
+                          else row["team2_name"])
+                # Two goals can land inside one 5s poll. Recording only the
+                # first left goal_data shorter than the final score, which the
+                # finish path then hid by overwriting the score columns.
+                for _ in range(delta):
+                    self.db.record_goal(self.match_id, {
+                        "T": team, "M": minute, "S": elapsed,
+                        "H": half, **live_1x2,
+                    })
                 logger.info(
-                    f"[{self.match_id}] ⚽ GOAL — "
-                    f"{row['team1_name']} | min {minute} H{half}"
-                    + (f" | live {live_1x2.get('lh')}/{live_1x2.get('ld')}/{live_1x2.get('la')}" if live_1x2 else "")
-                )
-
-            if t2_score > row["team2_score"]:
-                self.db.record_goal(
-                    self.match_id, {"T": 2, "M": minute, "H": half, **live_1x2}
-                )
-                logger.info(
-                    f"[{self.match_id}] ⚽ GOAL — "
-                    f"{row['team2_name']} | min {minute} H{half}"
-                    + (f" | live {live_1x2.get('lh')}/{live_1x2.get('ld')}/{live_1x2.get('la')}" if live_1x2 else "")
+                    f"[{self.match_id}] ⚽ {delta} GOAL — {scorer}"
+                    f" | min {minute} H{half}"
+                    + (f" | live {live_1x2.get('lh')}/{live_1x2.get('ld')}"
+                       f"/{live_1x2.get('la')}" if live_1x2 else "")
                 )
 
         # ── Odd lock tracking ────────────────────────────────────────────────
@@ -487,8 +379,14 @@ class MatchMonitor:
                     f"[{self.match_id}] ⚠ Odd locks: {lock_count}"
                 )
 
+        # ── Heartbeat the row ────────────────────────────────────────────────
+        # Rows are otherwise only written when a goal or a lock happens, so a
+        # goalless half looked exactly like an abandoned fixture. One cheap
+        # update a minute makes "untouched for N seconds" mean what it says.
+        self._touch()
+
         # ── Finished? ────────────────────────────────────────────────────────
-        if status == "Match finished":
+        if status in FINISHED_STATUSES:
             # Pass the authoritative scores from the API so finish_match
             # can set result correctly even if goals were missed mid-game.
             # Also pass elapsed seconds (SC.TS) so we know actual game duration.
@@ -509,7 +407,7 @@ class MatchMonitor:
         t2n = row.get("team2_name", "?")
         sec = elapsed % 60 if elapsed else 0
 
-        if status in ("Pre-match bets", "Pre-game betting"):
+        if status in PREMATCH_STATUSES:
             logger.info(f"[{self.match_id}] ⏳ {t1n} vs {t2n} — {minute:02d}:{sec:02d}")
         else:
             logger.info(
@@ -535,6 +433,8 @@ class Engine:
         self.db       = db
         self.shutdown = threading.Event()
         self._monitors: dict[int, MatchMonitor] = {}
+        self._dropped:  dict[int, float] = {}   # match_id -> re-scan allowed at
+        self._last_reconcile = 0.0
 
         # Only register signal handlers when running in the main thread
         if threading.current_thread() is threading.main_thread():
@@ -561,6 +461,7 @@ class Engine:
             try:
                 self._scan()
                 self._cleanup()
+                self._reconcile()
             except Exception as e:
                 logger.error(f"Engine error: {e}", exc_info=True)
             self.shutdown.wait(timeout=config.SCAN_INTERVAL)
@@ -573,6 +474,7 @@ class Engine:
             return
 
         new = 0
+        now = time.time()
         for entry in data["Value"]:
             match_id = entry.get("I")
             league   = entry.get("L", "")
@@ -585,10 +487,15 @@ class Engine:
                 continue
             if self.db.is_finished(match_id):
                 continue
+            # Give up on a fixture the feed keeps listing without state, but
+            # only for a while — the next iteration's games must still be
+            # collected.
+            if self._dropped.get(match_id, 0) > now:
+                continue
 
-            sc      = entry.get("SC", {})
-            status  = sc.get("I") or sc.get("CPS", "")
-            elapsed = sc.get("TS", 0)
+            sc      = entry.get("SC", {}) or {}
+            status  = read_status(sc)
+            elapsed = sc.get("TS") or 0
             if _game_starts_too_late(status, elapsed):
                 continue
 
@@ -601,18 +508,112 @@ class Engine:
         logger.info(f"Scan complete — monitoring {total} matches ({new} new)")
 
     def _cleanup(self):
-        """Remove monitors whose timers have stopped (match finished)."""
+        """Remove monitors whose timers have stopped, and cool off the ones
+        that stopped because the feed refused to describe the fixture."""
         done = [mid for mid, m in self._monitors.items() if m.is_dead]
+        now  = time.time()
         for mid in done:
-            if not self.db.is_finished(mid):
+            m = self._monitors.pop(mid)
+            if m.gave_up:
+                self._dropped[mid] = now + config.DROP_COOLDOWN_SECS
+                logger.warning(
+                    f"[{mid}] monitor gave up — not re-monitored for "
+                    f"{config.DROP_COOLDOWN_SECS}s. Row stays open until "
+                    f"reconcile_open_rows() resolves it."
+                )
+            elif not self.db.is_finished(mid):
                 logger.warning(
                     f"[{mid}] monitor ended before match finished — "
                     f"will restart on next scan."
                 )
-            # Always drop dead monitors, otherwise _scan() skips this match forever.
-            del self._monitors[mid]
         if done:
+            stale = [k for k, v in self._dropped.items() if v <= now]
+            for k in stale:
+                del self._dropped[k]
             logger.debug(f"Cleaned up {len(done)} finished monitors.")
+
+    def _reconcile(self):
+        now = time.time()
+        if now - getattr(self, "_last_reconcile", 0) < config.RECONCILE_SECS:
+            return
+        self._last_reconcile = now
+        try:
+            stats = reconcile_open_rows(self.db)
+        except Exception as e:
+            logger.error(f"reconcile failed: {e}")
+            return
+        if stats["finished"] or stats["voided"]:
+            logger.info(
+                f"Reconciled {stats['open']} open rows: {stats['finished']} "
+                f"closed from the feed, {stats['voided']} marked unresolved."
+            )
+
+
+# ---------------------------------------------------------------------------
+# Reconciliation
+# ---------------------------------------------------------------------------
+
+def reconcile_open_rows(db, dry_run: bool = False) -> dict:
+    """
+    Close rows no monitor is watching any more.
+
+    Two ways a row gets stranded at status=0: the process dies mid-game, or
+    the fixture leaves the feed before a finish frame is polled. For the first
+    the next scan re-attaches, and if the game is over the list still carries
+    the final scoreline for a while, so taking it is free and authoritative.
+    For the second there is no scoreline to be found, and writing the
+    part-game numbers we happened to see would teach every downstream pattern
+    a result that never happened — so the row is marked unresolved instead.
+    """
+    stats = {"open": 0, "finished": 0, "voided": 0, "still_running": 0}
+    rows = db.open_rows(older_than_secs=config.STALE_ROW_SECS)
+    stats["open"] = len(rows)
+    if not rows:
+        return stats
+
+    data = api_get(url_list()) or {}
+    listed = {}
+    for entry in data.get("Value", []) or []:
+        sc = entry.get("SC") or {}
+        listed[entry.get("I")] = (read_status(sc), sc.get("TS") or 0,
+                                  sc.get("FS") or {})
+    if not listed:
+        # A feed outage is not evidence that matches were never finished.
+        logger.warning("reconcile: games list empty — nothing to compare")
+        return stats
+
+    for r in rows:
+        entry = listed.get(r["id"])
+        if entry:
+            status, elapsed, fs = entry
+            if status in FINISHED_STATUSES:
+                label = (f"finish {r['id']} from feed: "
+                         f"{fs.get('S1')}-{fs.get('S2')} at TS={elapsed}")
+                ok = True if dry_run else db.finish_match(
+                    r["id"], fs.get("S1"), fs.get("S2"), elapsed or None)
+                if ok:
+                    stats["finished"] += 1
+                    logger.info(("DRY " if dry_run else "") + label)
+            else:
+                # Pre-match or in play and simply goalless — leave it alone.
+                stats["still_running"] += 1
+                if dry_run:
+                    logger.info(f"DRY keep {r['id']}: feed says {status!r} "
+                                f"(age {r['age']}s)")
+            continue
+        reason = (f"no finish frame captured; feed stopped listing the "
+                  f"fixture {r['age']}s after the last write")
+        if dry_run:
+            stats["voided"] += 1
+            logger.info(f"DRY void {r['id']}: {reason}")
+        elif db.void_match(r["id"], reason):
+            stats["voided"] += 1
+            logger.warning(
+                f"[{r['id']}] marked unresolved — last scoreline seen "
+                f"{r['team1_score']}-{r['team2_score']} is not a result"
+            )
+
+    return stats
 
 
 # ---------------------------------------------------------------------------

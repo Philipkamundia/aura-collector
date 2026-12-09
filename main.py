@@ -76,7 +76,14 @@ def main():
     logger.info("AURA — Starting collector + predictor on single server")
     logger.info("=" * 60)
 
-    # Graceful shutdown on SIGINT / SIGTERM
+    # Start reporter (daily check + weekly report)
+    from reporter import Reporter
+    reporter = Reporter()
+    reporter.start()
+
+    # Graceful shutdown on SIGINT / SIGTERM. The reporter has to exist before
+    # the handler is installed — a signal arriving during start-up used to
+    # raise NameError inside the handler and leave the threads running.
     shutdown = threading.Event()
 
     def handle_signal(signum, frame):
@@ -87,11 +94,6 @@ def main():
 
     signal.signal(signal.SIGINT,  handle_signal)
     signal.signal(signal.SIGTERM, handle_signal)
-
-    # Start reporter (daily check + weekly report)
-    from reporter import Reporter
-    reporter = Reporter()
-    reporter.start()
 
     # Start collector first
     collector_thread = threading.Thread(
