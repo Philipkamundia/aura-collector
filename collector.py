@@ -175,6 +175,39 @@ def parse_scheduler(sc: dict) -> dict:
 _snap_failures = 0
 _snap_disabled = False
 
+# Whole-database gate, re-read at most every SNAPSHOT_DISK_CHECK_SECS across all
+# monitors. The relation budget cannot protect against a full disk, because a
+# prune only runs hourly and the provider's quota is invisible from inside SQL.
+# Blocking here is reversible, so it recovers on its own once space frees up.
+_disk_full      = False
+_disk_checked   = 0.0
+
+
+def _disk_blocks_snapshots(db) -> bool:
+    """True while the database as a whole is over its ceiling."""
+    global _disk_full, _disk_checked
+    ceiling = config.SNAPSHOT_DISK_MAX_BYTES
+    if not ceiling:
+        return False
+    now = time.time()
+    if now - _disk_checked < config.SNAPSHOT_DISK_CHECK_SECS:
+        return _disk_full
+    _disk_checked = now
+    size = db.database_size()
+    blocked = bool(size) and size > ceiling
+    if blocked != _disk_full:
+        if blocked:
+            logger.error(
+                f"odds_snapshots paused: database at {size/1e6:.0f} MB over the "
+                f"{ceiling/1e6:.0f} MB ceiling. Snapshots resume when it drops; "
+                f"`matches` writes are unaffected either way."
+            )
+        else:
+            logger.info(f"odds_snapshots resumed: database back under "
+                        f"{ceiling/1e6:.0f} MB ({size/1e6:.0f} MB).")
+    _disk_full = blocked
+    return blocked
+
 
 class MatchMonitor:
     """
@@ -246,6 +279,8 @@ class MatchMonitor:
         """
         global _snap_failures, _snap_disabled
         if not config.SNAPSHOT_ENABLED or _snap_disabled:
+            return
+        if _disk_blocks_snapshots(self.db):
             return
         score = (t1 or 0, t2 or 0)
         live  = status not in PREMATCH_STATUSES
@@ -564,6 +599,7 @@ class Engine:
             stats = self.db.prune_snapshots(config.SNAPSHOT_RETENTION_DAYS,
                                            config.SNAPSHOT_MAX_BYTES)
             cost = self.db.snapshot_cost()
+            db_bytes = self.db.database_size()
         except Exception as e:
             logger.error(f"snapshot maintenance failed: {e}")
             return
@@ -581,6 +617,9 @@ class Engine:
             f"budget ({cost.get('disk_bytes', 0)/1e6:.0f} MB relation), newest "
             f"{age}; pruned {stats['age_deleted']} by age + "
             f"{stats['budget_deleted']} by budget over {stats['batches']} batches"
+            + (f" | database at {db_bytes/1e6:.0f} MB of the "
+               f"{config.SNAPSHOT_DISK_MAX_BYTES/1e6:.0f} MB ceiling"
+               if db_bytes else "")
         )
 
     def _scan(self):

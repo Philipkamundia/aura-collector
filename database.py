@@ -725,6 +725,24 @@ class Database:
             logger.error(f"snapshot_bytes: {e}")
             return 0
 
+    def database_size(self) -> int:
+        """
+        Total bytes of the database, not of one table.
+
+        `pg_database_size` is the only disk number that reflects the quota the
+        provider enforces, and it is worth reading because the useful-bytes
+        estimate for the snapshots cannot see the rest of the cluster. Returns 0
+        when the query fails, which reads as "room available" to the caller.
+        """
+        try:
+            with self.cursor() as cur:
+                cur.execute("SELECT pg_database_size(current_database()) AS bytes")
+                row = cur.fetchone()
+                return int(row["bytes"]) if row else 0
+        except Exception as e:
+            logger.error(f"database_size: {e}")
+            return 0
+
     def prune_snapshots(self, retention_days: int, max_bytes: int,
                         batch_rows: int = 50_000, max_batches: int = 20) -> dict:
         """

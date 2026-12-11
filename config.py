@@ -143,17 +143,26 @@ SNAPSHOT_LIVE_SECS     = float(os.environ.get("SNAPSHOT_LIVE_SECS", "30"))
 # A board identical to the one already stored is not worth a second row. Measured
 # pre-match, 31 of 36 polls carried a board nobody had changed.
 SNAPSHOT_SKIP_IDENTICAL = os.environ.get("SNAPSHOT_SKIP_IDENTICAL", "1") == "1"
-# Retention and the hard ceiling on what the history may occupy. The ceiling is
-# the one that protects the database: `matches` must never lose a write because
-# an optional table filled the disk, so it is set low against a free-tier quota
-# and is worth raising (env var, no rebuild) once the plan is known.
+# Retention and the hard ceiling on what the history may occupy. Measured on the
+# deployed build: 11,400 rows/day at 1.07 KiB = 12.4 MB/day, so 45 days of
+# retention would need ~558 MB. The ceiling is what protects the database
+# instead: `matches` must never lose a write because an optional table filled
+# the disk. 120 MB is ~9 days of boards, which is more than the tests need.
 SNAPSHOT_RETENTION_DAYS = int(os.environ.get("SNAPSHOT_RETENTION_DAYS", "45"))
 SNAPSHOT_MAX_BYTES      = int(os.environ.get("SNAPSHOT_MAX_BYTES",
-                                             str(200 * 1024 * 1024)))
+                                             str(120 * 1024 * 1024)))
 SNAPSHOT_PRUNE_SECS     = int(os.environ.get("SNAPSHOT_PRUNE_SECS", "3600"))
 # Consecutive snapshot write failures before this process stops trying. A quota
 # or a permissions problem should cost the history, not the collector.
 SNAPSHOT_MAX_FAILURES   = int(os.environ.get("SNAPSHOT_MAX_FAILURES", "20"))
+# Whole-database gate, checked before any snapshot write. Pruning cannot react
+# fast enough to a disk that is already full, and the real quota is invisible
+# from inside SQL (`pg_database_size` reports usage, never the limit), so the
+# writer stops itself while there is still room for the tables that matter.
+# Self-clearing: when the size falls back under, boards resume.
+SNAPSHOT_DISK_MAX_BYTES  = int(os.environ.get("SNAPSHOT_DISK_MAX_BYTES",
+                                              str(170 * 1024 * 1024)))
+SNAPSHOT_DISK_CHECK_SECS = int(os.environ.get("SNAPSHOT_DISK_CHECK_SECS", "600"))
 
 # ── Logging ───────────────────────────────────────────────────────────────────
 LOG_LEVEL  = os.environ.get("LOG_LEVEL", "INFO")
