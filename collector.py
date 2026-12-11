@@ -569,7 +569,8 @@ class Engine:
             return
         if not cost:
             return
-        age = (now - cost["last_at"].timestamp()) if cost.get("last_at") else None
+        age = (f"{now - cost['last_at'].timestamp():.0f}s ago"
+               if cost.get("last_at") else "no rows")
         useful = (cost.get("rows", 0) or 0) * (cost.get("mean_bytes", 0) or 0)
         logger.info(
             f"📸 odds_snapshots: {cost['rows']} rows, "
@@ -578,7 +579,7 @@ class Engine:
             f"{(cost.get('mean_bytes', 0) or 0)/1024:.1f} KiB stored, "
             f"{useful/1e6:.0f} MB kept of a {config.SNAPSHOT_MAX_BYTES/1e6:.0f} MB "
             f"budget ({cost.get('disk_bytes', 0)/1e6:.0f} MB relation), newest "
-            f"{age:.0f}s ago; pruned {stats['age_deleted']} by age + "
+            f"{age}; pruned {stats['age_deleted']} by age + "
             f"{stats['budget_deleted']} by budget over {stats['batches']} batches"
         )
 
