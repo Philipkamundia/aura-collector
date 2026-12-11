@@ -168,6 +168,14 @@ def parse_scheduler(sc: dict) -> dict:
 # Per-match monitor
 # ---------------------------------------------------------------------------
 
+# Consecutive odds_snapshots write failures across every monitor. The history is
+# the asset this project cannot rebuild, but `matches` is the asset it cannot
+# afford to lose: a quota or permissions problem must stop the snapshot writes,
+# not the collector.
+_snap_failures = 0
+_snap_disabled = False
+
+
 class MatchMonitor:
     """
     Polls a single match on a timer until it finishes or the engine shuts down.
@@ -185,6 +193,12 @@ class MatchMonitor:
         self._stateless = 0            # consecutive polls with no feed state
         self._last_touch = 0.0         # wall clock of the last heartbeat write
         self.gave_up = False           # feed stopped describing this fixture
+        # snapshot bookkeeping — what was stored, not what was seen, so a write
+        # that failed does not make the next poll think the board is on disk.
+        self._last_snap = 0.0
+        self._last_grid = None
+        self._snap_score = None
+        self._snap_live = None
 
     @property
     def is_dead(self) -> bool:
@@ -215,6 +229,65 @@ class MatchMonitor:
             return
         self._last_touch = now
         self.db.touch(self.match_id)
+
+    def _snapshot(self, game: dict, ge: list, status: str, elapsed: int,
+                  t1: int, t2: int, force: bool = False):
+        """
+        Append the whole price board for this instant.
+
+        Why it exists: `matches` holds one price row per fixture and later polls
+        overwrite it, so line movement and every group parse_odds skips are
+        unmeasurable from it no matter how good an idea is. This is the append
+        half — all ~100 legs, with the clock and scoreline that go with them.
+
+        A goal forces a write even off-cadence: the price at the moment the
+        score changed is the only in-play observation that cannot be recovered
+        from a later frame.
+        """
+        global _snap_failures, _snap_disabled
+        if not config.SNAPSHOT_ENABLED or _snap_disabled:
+            return
+        score = (t1 or 0, t2 or 0)
+        live  = status not in PREMATCH_STATUSES
+        moved = self._snap_score is not None and score != self._snap_score
+        # The frame that flips from pre-match to in play is the kickoff board —
+        # the last quote available before the ball moves, and the reference point
+        # for every in-play price after it. Never miss it to a cadence window.
+        switched = self._snap_live is not None and live != self._snap_live
+        interval = (config.SNAPSHOT_LIVE_SECS if live
+                    else config.SNAPSHOT_PREMATCH_SECS)
+        now = time.time()
+        if not (force or moved or switched) and now - self._last_snap < interval:
+            return
+
+        grid = pricing.snapshot_grid(ge)
+        if not grid:
+            return
+        if config.SNAPSHOT_SKIP_IDENTICAL and not (force or moved or switched) \
+                and grid == self._last_grid:
+            self._last_snap = now        # nothing moved — wait out the interval
+            return
+
+        minute = min(math.floor(elapsed / 60), 90) if elapsed else 0
+        if not self.db.record_snapshot(
+                self.match_id, grid, phase=status, live=1 if live else 0,
+                game_seconds=elapsed or 0, minute=minute,
+                score1=t1, score2=t2, kickoff_time=game.get("S", 0) or 0,
+                n_locked=pricing.count_locks(ge)):
+            _snap_failures += 1
+            if _snap_failures >= config.SNAPSHOT_MAX_FAILURES and not _snap_disabled:
+                _snap_disabled = True
+                logger.error(
+                    f"odds_snapshots writes failed {_snap_failures} times in a row — "
+                    f"snapshots disabled for this process. The match rows are "
+                    f"unaffected; fix the database and restart to resume the history."
+                )
+            return
+        _snap_failures = 0
+        self._last_snap  = now
+        self._last_grid  = grid
+        self._snap_score = score
+        self._snap_live  = live
 
     def _poll(self):
         """Timer callback. An exception must never end the polling chain silently."""
@@ -288,6 +361,7 @@ class MatchMonitor:
 
         ge         = game.get("GE", [])
         lock_count = pricing.count_locks(ge)
+        self._snapshot(game, ge, status, elapsed, t1_score, t2_score)
 
         row = self.db.get_match(self.match_id)
 
@@ -387,6 +461,10 @@ class MatchMonitor:
 
         # ── Finished? ────────────────────────────────────────────────────────
         if status in FINISHED_STATUSES:
+            # The terminal frame is the only one holding the settled board
+            # against the settled scoreline, so it is stored off-cadence.
+            self._snapshot(game, ge, status, elapsed, t1_score, t2_score,
+                           force=True)
             # Pass the authoritative scores from the API so finish_match
             # can set result correctly even if goals were missed mid-game.
             # Also pass elapsed seconds (SC.TS) so we know actual game duration.
@@ -435,6 +513,7 @@ class Engine:
         self._monitors: dict[int, MatchMonitor] = {}
         self._dropped:  dict[int, float] = {}   # match_id -> re-scan allowed at
         self._last_reconcile = 0.0
+        self._last_prune     = 0.0
 
         # Only register signal handlers when running in the main thread
         if threading.current_thread() is threading.main_thread():
@@ -462,9 +541,46 @@ class Engine:
                 self._scan()
                 self._cleanup()
                 self._reconcile()
+                self._prune()
             except Exception as e:
                 logger.error(f"Engine error: {e}", exc_info=True)
             self.shutdown.wait(timeout=config.SCAN_INTERVAL)
+
+    def _prune(self):
+        """
+        Hold the price history inside its budget and log what it costs.
+
+        The table only ever grows, and the database it lives in does not, so the
+        writer is also the janitor. The same call reports rows / mean bytes /
+        disk, which is the number the cadence knobs get tuned against.
+        """
+        if not config.SNAPSHOT_ENABLED:
+            return
+        now = time.time()
+        if now - self._last_prune < config.SNAPSHOT_PRUNE_SECS:
+            return
+        self._last_prune = now
+        try:
+            stats = self.db.prune_snapshots(config.SNAPSHOT_RETENTION_DAYS,
+                                           config.SNAPSHOT_MAX_BYTES)
+            cost = self.db.snapshot_cost()
+        except Exception as e:
+            logger.error(f"snapshot maintenance failed: {e}")
+            return
+        if not cost:
+            return
+        age = (now - cost["last_at"].timestamp()) if cost.get("last_at") else None
+        useful = (cost.get("rows", 0) or 0) * (cost.get("mean_bytes", 0) or 0)
+        logger.info(
+            f"📸 odds_snapshots: {cost['rows']} rows, "
+            f"{cost.get('fixtures_24h') or 0} fixtures in 24h, mean "
+            f"{cost.get('mean_legs', 0):.0f} legs / "
+            f"{(cost.get('mean_bytes', 0) or 0)/1024:.1f} KiB stored, "
+            f"{useful/1e6:.0f} MB kept of a {config.SNAPSHOT_MAX_BYTES/1e6:.0f} MB "
+            f"budget ({cost.get('disk_bytes', 0)/1e6:.0f} MB relation), newest "
+            f"{age:.0f}s ago; pruned {stats['age_deleted']} by age + "
+            f"{stats['budget_deleted']} by budget over {stats['batches']} batches"
+        )
 
     def _scan(self):
         """Fetch the games list and start monitors for new qualifying matches."""

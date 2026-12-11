@@ -467,3 +467,31 @@ def count_locks(ge: list) -> int:
     return sum(1 for group in ge or []
                for e in _flatten(group.get("E", [])) if e.get("B", False))
 
+
+def snapshot_grid(ge: list) -> list:
+    """
+    The whole board as [[G, T, P, C, B], ...] — every leg of every group,
+    including the ones parse_odds ignores (G=8 double chance, G=15/G=62 each
+    team's own goal line, G=136 correct score, G=9939 exact total goals).
+
+    Keyless on purpose: the payload ships no market names, a leg is already
+    identified by (G, T, P), and the array is ~3x smaller than the source
+    objects, which is what makes a dense history affordable. Prices stay raw —
+    de-vigging is a choice the analysis makes, not the capture. A suspended leg
+    keeps its last quote with B=1, because "the market is off this" is itself
+    the observation. A leg with no P is kept if it is priced: that is the
+    residual cell of the scoreline grid, and dropping it silently renormalises
+    the market.
+    """
+    out = []
+    for group in ge or []:
+        if not isinstance(group, dict):
+            continue
+        g = group.get("G")
+        for e in _flatten(group.get("E", []) or []):
+            if not isinstance(e, dict) or not e.get("C"):
+                continue
+            out.append([g, e.get("T"), e.get("P"), e.get("C"),
+                        1 if e.get("B") else 0])
+    return out
+

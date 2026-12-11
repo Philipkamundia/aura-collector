@@ -125,6 +125,36 @@ RECONCILE_SECS   = int(os.environ.get("RECONCILE_SECS", "300"))
 # the alert is voided rather than left open and silently lost from the sample.
 RESOLVE_GRACE_SECS = int(os.environ.get("RESOLVE_GRACE_SECS", "2400"))
 
+# ── Odds history snapshots ────────────────────────────────────────────────────
+# `matches` keeps one price row per fixture and overwrites it, so line movement
+# and every group the parser ignores (double chance, the correct-score grid,
+# exact total goals, each team's own goal line) exist nowhere. `odds_snapshots`
+# appends the whole board instead. The only cost is disk, so the cadence and the
+# budget are here rather than in code: they get tuned from the deployed numbers
+# without a rebuild.
+SNAPSHOT_ENABLED      = os.environ.get("SNAPSHOT_ENABLED", "1") == "1"
+# Seconds between stored boards, before and during play. Measured on the live
+# feed: a match runs ~1,070 s of wall clock for 5,400 s of game time (1 game
+# minute = ~12 s), a pre-match row is watched for ~940 s, a full board is ~100
+# legs / 2.0 KiB of text and an in-play board is much smaller. At these numbers
+# the history costs ~13 MB/day, and the collector logs what it actually costs.
+SNAPSHOT_PREMATCH_SECS = float(os.environ.get("SNAPSHOT_PREMATCH_SECS", "180"))
+SNAPSHOT_LIVE_SECS     = float(os.environ.get("SNAPSHOT_LIVE_SECS", "30"))
+# A board identical to the one already stored is not worth a second row. Measured
+# pre-match, 31 of 36 polls carried a board nobody had changed.
+SNAPSHOT_SKIP_IDENTICAL = os.environ.get("SNAPSHOT_SKIP_IDENTICAL", "1") == "1"
+# Retention and the hard ceiling on what the history may occupy. The ceiling is
+# the one that protects the database: `matches` must never lose a write because
+# an optional table filled the disk, so it is set low against a free-tier quota
+# and is worth raising (env var, no rebuild) once the plan is known.
+SNAPSHOT_RETENTION_DAYS = int(os.environ.get("SNAPSHOT_RETENTION_DAYS", "45"))
+SNAPSHOT_MAX_BYTES      = int(os.environ.get("SNAPSHOT_MAX_BYTES",
+                                             str(200 * 1024 * 1024)))
+SNAPSHOT_PRUNE_SECS     = int(os.environ.get("SNAPSHOT_PRUNE_SECS", "3600"))
+# Consecutive snapshot write failures before this process stops trying. A quota
+# or a permissions problem should cost the history, not the collector.
+SNAPSHOT_MAX_FAILURES   = int(os.environ.get("SNAPSHOT_MAX_FAILURES", "20"))
+
 # ── Logging ───────────────────────────────────────────────────────────────────
 LOG_LEVEL  = os.environ.get("LOG_LEVEL", "INFO")
 LOG_FORMAT = "%(asctime)s [%(levelname)s] %(message)s"

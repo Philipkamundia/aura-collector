@@ -145,6 +145,48 @@ CREATE_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_result    ON matches (result) WHERE status = 1",
 ]
 
+# ---------------------------------------------------------------------------
+# Append-only price history
+# ---------------------------------------------------------------------------
+# `matches` keeps one row per fixture and later polls overwrite the price
+# columns in place, so line movement is unmeasurable from it: there is no
+# before-and-after, only whatever the last write happened to be. This table is
+# the other half — one row per (fixture, moment), holding the whole board as the
+# feed quoted it, including the groups `matches` never parses (double chance,
+# the correct-score grid, exact total goals, each team's own goal line).
+#
+# The grid is stored keyless as [[G, T, P, C, B], ...] because the group ids
+# carry no names in the payload and every leg is keyed by (G, T, P) anyway.
+# Prices stay raw: de-vigging is a choice the analysis makes, not the capture.
+CREATE_SNAPSHOTS = """
+CREATE TABLE IF NOT EXISTS odds_snapshots (
+    match_id       BIGINT      NOT NULL,
+    -- time the payload arrived, from the collector's clock
+    at             TIMESTAMPTZ NOT NULL,
+    kickoff_time   BIGINT      NOT NULL DEFAULT 0,
+    -- feed phase at this instant: "Pre-game betting", "1st half", ...
+    phase          TEXT        NOT NULL DEFAULT '',
+    live           SMALLINT    NOT NULL DEFAULT 0,
+    game_seconds   INT         NOT NULL DEFAULT 0,
+    minute         SMALLINT    NOT NULL DEFAULT 0,
+    score1         SMALLINT,
+    score2         SMALLINT,
+    n_legs         SMALLINT    NOT NULL DEFAULT 0,
+    n_locked       SMALLINT    NOT NULL DEFAULT 0,
+    -- one board: [[G, T, P, C, B], ...] for every leg the feed quoted.
+    -- json, not jsonb: a board is ~500 numbers and jsonb re-encodes each as a
+    -- numeric datum, which tripled the stored size in _audit/snapshot_layout.py.
+    grid           JSON        NOT NULL,
+    PRIMARY KEY (match_id, at)
+)
+"""
+
+SNAPSHOT_INDEXES = [
+    # pruning and "everything captured in this window" both scan on time
+    "CREATE INDEX IF NOT EXISTS idx_snap_at   ON odds_snapshots (at)",
+    "CREATE INDEX IF NOT EXISTS idx_snap_live ON odds_snapshots (at) WHERE live = 1",
+]
+
 # Auto-update last_updated on every row change
 CREATE_FUNCTION = """
 CREATE OR REPLACE FUNCTION set_last_updated()
@@ -273,6 +315,22 @@ class Database:
                 cur.execute(idx)
             cur.execute(CREATE_FUNCTION)
             cur.execute(CREATE_TRIGGER)
+            cur.execute(CREATE_SNAPSHOTS)
+            for idx in SNAPSHOT_INDEXES:
+                cur.execute(idx)
+
+            # The first build of this table stored the board as jsonb, which
+            # costs ~3x what the same board costs as json. Cheap to convert, and
+            # the table is empty in every deployment that reaches this line.
+            cur.execute("""
+                SELECT data_type FROM information_schema.columns
+                WHERE table_name = 'odds_snapshots' AND column_name = 'grid'
+            """)
+            row = cur.fetchone()
+            if row and row["data_type"] == "jsonb":
+                cur.execute("ALTER TABLE odds_snapshots "
+                            "ALTER COLUMN grid TYPE json USING (grid::text)::json")
+                logger.info("Migration: odds_snapshots.grid jsonb -> json")
 
             # Migrations: add any missing columns
             cur.execute("""
@@ -577,6 +635,159 @@ class Database:
         except Exception as e:
             logger.error(f"reactivate({match_id}): {e}")
             return False
+
+    def record_snapshot(self, match_id: int, grid: list, *, phase: str = "",
+                        live: int = 0, game_seconds: int = 0, minute: int = 0,
+                        score1=None, score2=None, kickoff_time: int = 0,
+                        n_locked: int = 0) -> bool:
+        """
+        Append one whole price board for one fixture.
+
+        Nothing is derived here and nothing is overwritten: `at` is the server
+        clock, so a repeat of the same instant cannot collide, and a failed
+        write costs one snapshot rather than corrupting a row.
+        """
+        sql = """
+        INSERT INTO odds_snapshots (
+            match_id, at, kickoff_time, phase, live, game_seconds, minute,
+            score1, score2, n_legs, n_locked, grid
+        ) VALUES (
+            %s, NOW(), %s, %s, %s, %s, %s, %s, %s, %s, %s, %s::json
+        )
+        ON CONFLICT (match_id, at) DO NOTHING
+        """
+        try:
+            with self.cursor() as cur:
+                cur.execute(sql, (
+                    match_id, kickoff_time or 0, (phase or "")[:40],
+                    1 if live else 0, game_seconds or 0, minute or 0,
+                    score1, score2, len(grid), n_locked,
+                    json.dumps(grid, separators=(",", ":")),
+                ))
+            return True
+        except Exception as e:
+            logger.error(f"record_snapshot({match_id}): {e}")
+            return False
+
+    def snapshot_cost(self) -> dict:
+        """
+        What the history is costing right now, so the cadence gets tuned from
+        the deployed numbers instead of a guess. Deliberately cheap: it runs
+        hourly inside the collector, so the averages come from the most recent
+        rows and `disk_bytes` is the relation size, not a scan. `mean_bytes` is
+        the stored size of a board, i.e. after TOAST compression.
+        """
+        sql = """
+        SELECT count(*)::bigint                                       AS rows,
+               pg_total_relation_size('odds_snapshots')::bigint        AS disk_bytes,
+               coalesce((SELECT avg(pg_column_size(grid)) FROM
+                          (SELECT grid FROM odds_snapshots
+                           ORDER BY at DESC LIMIT 5000) s), 0)::float  AS mean_bytes,
+               coalesce((SELECT avg(n_legs) FROM
+                          (SELECT n_legs FROM odds_snapshots
+                           ORDER BY at DESC LIMIT 5000) s), 0)::float  AS mean_legs,
+               (SELECT count(DISTINCT match_id) FROM odds_snapshots
+                 WHERE at > NOW() - interval '24 hours')::bigint       AS fixtures_24h,
+               (SELECT min(at) FROM odds_snapshots)                    AS first_at,
+               (SELECT max(at) FROM odds_snapshots)                    AS last_at
+        FROM odds_snapshots
+        """
+        try:
+            with self.cursor() as cur:
+                cur.execute(sql)
+                row = cur.fetchone()
+                return dict(row) if row else {}
+        except Exception as e:
+            logger.error(f"snapshot_cost: {e}")
+            return {}
+
+    def snapshot_bytes(self) -> int:
+        """
+        Useful bytes in the history: rows x the stored size of a recent sample.
+
+        This is what the budget is measured against rather than
+        pg_total_relation_size, because a DELETE leaves the file at its
+        high-water mark until autovacuum gets to it. Driving a prune loop off the
+        file size would therefore keep deleting until the table was empty.
+        """
+        sql = """
+        SELECT (SELECT count(*) FROM odds_snapshots) *
+               coalesce((SELECT avg(pg_column_size(grid)) FROM
+                          (SELECT grid FROM odds_snapshots
+                           ORDER BY at DESC LIMIT 5000) s), 0) AS bytes
+        """
+        try:
+            with self.cursor() as cur:
+                cur.execute(sql)
+                row = cur.fetchone()
+                return int(row["bytes"]) if row else 0
+        except Exception as e:
+            logger.error(f"snapshot_bytes: {e}")
+            return 0
+
+    def prune_snapshots(self, retention_days: int, max_bytes: int,
+                        batch_rows: int = 50_000, max_batches: int = 20) -> dict:
+        """
+        Keep the history bounded, because this table is the only thing in the
+        project that grows without limit.
+
+        Age goes first (a snapshot older than the retention window has no
+        analysis left that wants it). Then, if the relation is still over the
+        byte budget, the oldest rows go until it is not — the budget is what
+        protects the database, the retention is what protects the analysis.
+        """
+        out = {"age_deleted": 0, "budget_deleted": 0, "batches": 0}
+        try:
+            # `cur.rowcount` is gone once the block closes, so the batch size is
+            # read inside it.
+            def drop(pred):
+                total = 0
+                for _ in range(max_batches):
+                    with self.cursor() as cur:
+                        cur.execute(f"""
+                        WITH victims AS (
+                            SELECT match_id, at FROM odds_snapshots
+                            WHERE {pred}
+                            ORDER BY at
+                            LIMIT %s
+                        )
+                        DELETE FROM odds_snapshots s
+                        USING victims v
+                        WHERE s.match_id = v.match_id AND s.at = v.at
+                        """, (batch_rows,))
+                        n = cur.rowcount
+                    total += n
+                    out["batches"] += 1
+                    if n < batch_rows:
+                        break
+                return total
+
+            if retention_days:
+                out["age_deleted"] = drop(
+                    "at < NOW() - make_interval(days => %d)" % max(1, int(retention_days)))
+            if max_bytes:
+                for _ in range(max_batches):
+                    if self.snapshot_bytes() <= max_bytes:
+                        break
+                    with self.cursor() as cur:
+                        cur.execute("""
+                        WITH victims AS (
+                            SELECT match_id, at FROM odds_snapshots
+                            ORDER BY at LIMIT %s
+                        )
+                        DELETE FROM odds_snapshots s
+                        USING victims v
+                        WHERE s.match_id = v.match_id AND s.at = v.at
+                        """, (batch_rows,))
+                        n = cur.rowcount
+                    out["budget_deleted"] += n
+                    out["batches"] += 1
+                    if n < batch_rows:
+                        break
+            return out
+        except Exception as e:
+            logger.error(f"prune_snapshots: {e}")
+            return out
 
     # ── reads ─────────────────────────────────────────────────────────────────
 
