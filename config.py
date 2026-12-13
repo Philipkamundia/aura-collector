@@ -111,8 +111,20 @@ HALF_LENGTH_SECS  = int(os.environ.get("HALF_LENGTH_SECS", "2700"))
 # A monitor otherwise writes only on goals and odd locks, so staleness could
 # not be told apart from a goalless half.
 TOUCH_SECS       = int(os.environ.get("TOUCH_SECS", "60"))
-# Polls with an empty SC shell before the monitor stops watching a fixture.
-STATELESS_POLLS  = int(os.environ.get("STATELESS_POLLS", "12"))
+# How long a feed may answer with an empty SC shell — no phase, no clock, no
+# scoreline — before the monitor stops watching the fixture. The previous gate
+# counted polls, and twelve of them is sixty seconds, so a monitor created
+# before kickoff abandoned its match while the ball was still in play. The
+# collector then first looked again after a burst of goals had landed and
+# stamped the whole burst at one late clock, which is why every half- and
+# minute-based law had to be measured on the pre-2026-12-09 window.
+STATELESS_MAX_SECS = int(os.environ.get("STATELESS_MAX_SECS", "900"))
+# Take goals from the games list as well as the per-match detail. The board
+# frame carries SC.FS (score), SC.TS (clock) and VI (the feed's fixture index)
+# for every match on it in one request per SCAN_INTERVAL, so a fixture whose
+# monitor dropped mid-match still gets its goals recorded — and VI, which the
+# detail payload only serves about an hour after kickoff, is captured live.
+LIST_GOALS       = os.environ.get("LIST_GOALS", "1") == "1"
 # How long a dropped fixture is left un-monitored before it may be retried.
 DROP_COOLDOWN_SECS = int(os.environ.get("DROP_COOLDOWN_SECS", "900"))
 # Only rows with no write for this long are reconciled, and only rows the feed

@@ -224,6 +224,7 @@ class MatchMonitor:
         self._crashes = 0              # consecutive poll crashes
         self._finish_failures = 0      # consecutive failed finish_match writes
         self._stateless = 0            # consecutive polls with no feed state
+        self._stateless_since = 0.0    # wall clock of the first of them
         self._last_touch = 0.0         # wall clock of the last heartbeat write
         self.gave_up = False           # feed stopped describing this fixture
         # snapshot bookkeeping — what was stored, not what was seen, so a write
@@ -324,6 +325,15 @@ class MatchMonitor:
         self._snap_score = score
         self._snap_live  = live
 
+    def _kickoff_passed(self) -> bool:
+        """True once the scheduled start is behind us, so a stateless frame is
+        a dropped fixture rather than a game that simply has not begun. A row
+        with no usable kickoff is treated as overdue, which keeps the old
+        behaviour for rows the feed never described."""
+        row = self.db.get_match(self.match_id)
+        ko = int((row or {}).get("kickoff_time") or 0)
+        return ko <= 0 or time.time() > ko
+
     def _poll(self):
         """Timer callback. An exception must never end the polling chain silently."""
         self._polling = True
@@ -367,17 +377,25 @@ class MatchMonitor:
         # counts. Stop watching it; the reconciler decides what it becomes.
         if not game or has_no_state(sc, fs):
             self._stateless += 1
-            if self._stateless >= config.STATELESS_POLLS:
+            if not self._stateless_since:
+                self._stateless_since = time.time()
+            # A fixture that has not started has no state to describe, which is
+            # not the feed dropping it. Twelve polls is sixty seconds, so a row
+            # created before kickoff was abandoned long before the ball moved,
+            # and the first goal the collector ever saw was already the third.
+            if (time.time() - self._stateless_since >= config.STATELESS_MAX_SECS
+                    and self._kickoff_passed()):
                 self.gave_up = True
                 logger.warning(
                     f"[{self.match_id}] feed carries no state for "
-                    f"{self._stateless} polls — dropping the monitor; the row "
-                    f"stays open for reconcile_open_rows()."
+                    f"{self._stateless} polls past kickoff — dropping the monitor; "
+                    f"the row stays open for reconcile_open_rows()."
                 )
                 return
             self._schedule()
             return
         self._stateless = 0
+        self._stateless_since = 0.0
 
         t1_score  = fs.get("S1", 0)
         t2_score  = fs.get("S2", 0)
@@ -420,6 +438,7 @@ class MatchMonitor:
                 "team2_name":   game.get("O2", ""),
                 "team1_score":  t1_score,
                 "team2_score":  t2_score,
+                "vi":           game.get("VI"),
                 **odds,
             }
             self.db.upsert_match(record)
@@ -455,26 +474,18 @@ class MatchMonitor:
             # mattered and 99.7% of goals were stored without a price.
             live_1x2 = pricing.live_1x2(ge)
 
-            # Score delta — record each goal with timing + live odds snapshot
-            for team, now_s, was_s in (
-                (1, t1_score, row["team1_score"]),
-                (2, t2_score, row["team2_score"]),
-            ):
-                delta = (now_s or 0) - (was_s or 0)
-                if delta <= 0:
-                    continue
-                scorer = (row["team1_name"] if team == 1
+            # Score delta — record each goal with timing + live odds snapshot.
+            # One call, one row lock: the games-list harvester may have stored
+            # these goals already, and the old per-team loop double counted when
+            # it did.
+            added = self.db.sync_live_state(
+                self.match_id, t1_score, t2_score, minute, elapsed,
+                game.get("VI"), source="detail", extra=live_1x2, half=half)
+            if added:
+                scorer = (row["team1_name"] if t1_score > (row["team1_score"] or 0)
                           else row["team2_name"])
-                # Two goals can land inside one 5s poll. Recording only the
-                # first left goal_data shorter than the final score, which the
-                # finish path then hid by overwriting the score columns.
-                for _ in range(delta):
-                    self.db.record_goal(self.match_id, {
-                        "T": team, "M": minute, "S": elapsed,
-                        "H": half, **live_1x2,
-                    })
                 logger.info(
-                    f"[{self.match_id}] ⚽ {delta} GOAL — {scorer}"
+                    f"[{self.match_id}] ⚽ {added} GOAL — {scorer}"
                     f" | min {minute} H{half}"
                     + (f" | live {live_1x2.get('lh')}/{live_1x2.get('ld')}"
                        f"/{live_1x2.get('la')}" if live_1x2 else "")
@@ -547,6 +558,7 @@ class Engine:
         self.shutdown = threading.Event()
         self._monitors: dict[int, MatchMonitor] = {}
         self._dropped:  dict[int, float] = {}   # match_id -> re-scan allowed at
+        self._board:    dict[int, tuple] = {}   # match_id -> last frame written
         self._last_reconcile = 0.0
         self._last_prune     = 0.0
 
@@ -622,6 +634,52 @@ class Engine:
                if db_bytes else "")
         )
 
+    def _harvest(self, entry: dict, sc: dict, status: str, elapsed: int) -> bool:
+        """
+        Write the goal clock from the games list instead of waiting on a monitor.
+
+        One list request already carries SC.FS (score), SC.TS (clock), SC.CP
+        (period) and the fixture's VI (the feed's own counter) for every match on
+        the board, and it is fetched every SCAN_INTERVAL regardless. The per-match
+        detail poll was the only writer, and it needs one request per fixture —
+        which is what the feed throttles. When it does, the monitor goes silent
+        mid-match, re-attaches with a score already several goals higher and
+        stamps the whole burst at one clock. The board never drops a fixture, so
+        the delta it reports is at most one goal and the minute is exact. It is
+        also the only place VI appears while a match is live.
+
+        Rows are only healed, never created here: creation belongs to the monitor,
+        so the odds columns keep coming from the detail payload. A frame whose
+        scoreline and VI we have already written is skipped without touching the
+        database, which keeps the whole board off the server between goals.
+        """
+        if not config.LIST_GOALS:
+            return False
+        match_id = entry.get("I")
+        fs = sc.get("FS") or {}
+        if not fs or status in PREMATCH_STATUSES:
+            return False
+        seen = (int(fs.get("S1") or 0), int(fs.get("S2") or 0), entry.get("VI"))
+        if self._board.get(match_id) == seen:
+            return False
+        minute = min(math.floor(elapsed / 60), 90) if elapsed else 0
+        try:
+            added = self.db.sync_live_state(
+                match_id, seen[0], seen[1], minute, elapsed,
+                seen[2], source="list")
+            # Only a completed call is cached, so a failed write is retried on
+            # the next scan rather than silently dropped until the next goal.
+            self._board[match_id] = seen
+            if added:
+                logger.info(
+                    f"[{match_id}] ⚽ {added} GOAL from the board frame "
+                    f"| min {minute} CP{sc.get('CP')}"
+                )
+            return bool(added)
+        except Exception as e:
+            logger.error(f"[{match_id}] board harvest failed: {e}")
+            return False
+
     def _scan(self):
         """Fetch the games list and start monitors for new qualifying matches."""
         data = api_get(url_list())
@@ -631,6 +689,7 @@ class Engine:
 
         new = 0
         now = time.time()
+        on_board = set()
         for entry in data["Value"]:
             match_id = entry.get("I")
             league   = entry.get("L", "")
@@ -639,6 +698,16 @@ class Engine:
                 continue
             if not _league_ok(league):
                 continue
+
+            sc      = entry.get("SC", {}) or {}
+            status  = read_status(sc)
+            elapsed = sc.get("TS") or 0
+
+            # Every fixture on the board, monitored or not — this is the writer
+            # that survives a dropped detail poll.
+            self._harvest(entry, sc, status, elapsed)
+            on_board.add(match_id)
+
             if match_id in self._monitors:
                 continue
             if self.db.is_finished(match_id):
@@ -648,10 +717,6 @@ class Engine:
             # collected.
             if self._dropped.get(match_id, 0) > now:
                 continue
-
-            sc      = entry.get("SC", {}) or {}
-            status  = read_status(sc)
-            elapsed = sc.get("TS") or 0
             if _game_starts_too_late(status, elapsed):
                 continue
 
@@ -659,6 +724,11 @@ class Engine:
             self._monitors[match_id] = monitor
             monitor.start()
             new += 1
+
+        # A fixture that left the board can come back with a different scoreline,
+        # so its cached frame has to go with it.
+        for mid in [k for k in self._board if k not in on_board]:
+            del self._board[mid]
 
         total = len(self._monitors)
         logger.info(f"Scan complete — monitoring {total} matches ({new} new)")

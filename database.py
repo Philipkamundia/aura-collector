@@ -22,6 +22,64 @@ import config
 
 logger = logging.getLogger(__name__)
 
+
+def place_missing_goals(goal_data, t1: int, t2: int, minute: int,
+                        elapsed: int, source: str = "detail",
+                        extra: dict = None, half: int = None) -> list:
+    """
+    The goal entries a live frame implies but the stored log does not hold.
+
+    A frame reports a scoreline, not an event list, so when it is ahead by more
+    than one goal the only honest statement about timing is a spread: the goals
+    are placed evenly across the interval since the last stored one and tagged
+    est=1. Interleaving alternates sides so a 1-2 burst does not read as three
+    straight goals for one team, and the newest goal — the single one whose
+    clock the frame genuinely observed — keeps the frame's own minute.
+
+    Returns [] when the log already reconciles, and when it holds more goals
+    than the frame claims: inventing negative entries to match a score the feed
+    no longer reports is worse than leaving the history for finish_match.
+    """
+    gd = list(goal_data or [])
+    have1 = sum(1 for g in gd if g.get("T") == 1)
+    have2 = sum(1 for g in gd if g.get("T") == 2)
+    miss1, miss2 = int(t1) - have1, int(t2) - have2
+    if miss1 < 0 or miss2 < 0:
+        return []
+    miss = miss1 + miss2
+    if not miss:
+        return []
+
+    last_m = max([int(g.get("M") or 0) for g in gd], default=0)
+    last_s = max([int(g.get("S") or 0) for g in gd], default=0)
+    order, a, b = [], miss1, miss2
+    while a > 0 or b > 0:
+        if a >= b:
+            order.append(1)
+            a -= 1
+        else:
+            order.append(2)
+            b -= 1
+    hi_m = max(last_m, minute)
+    hi_s = max(last_s, elapsed or 0)
+
+    out = []
+    for i, team in enumerate(order):
+        if miss == 1:
+            m, s, est = minute, elapsed or 0, 0
+        else:
+            frac = (i + 1) / (miss + 1)
+            m = min(90, int(round(last_m + (hi_m - last_m) * frac)))
+            s = int(round(last_s + (hi_s - last_s) * frac))
+            est = 1
+        out.append({"T": team, "M": m, "S": s,
+                    "H": (half if miss == 1 and half in (1, 2)
+                          else (1 if m <= 45 else 2)),
+                    "src": source, **(extra or {}),
+                    **({"est": est} if est else {})})
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Schema DDL
 # ---------------------------------------------------------------------------
@@ -143,6 +201,7 @@ CREATE_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_kickoff   ON matches (kickoff_time)",
     "CREATE INDEX IF NOT EXISTS idx_iteration ON matches (iteration)",
     "CREATE INDEX IF NOT EXISTS idx_result    ON matches (result) WHERE status = 1",
+    "CREATE INDEX IF NOT EXISTS idx_vi        ON matches (vi) WHERE vi IS NOT NULL",
 ]
 
 # ---------------------------------------------------------------------------
@@ -237,6 +296,7 @@ MIGRATIONS = [
     ("elapsed_seconds",  "ALTER TABLE matches ADD COLUMN IF NOT EXISTS elapsed_seconds  INTEGER DEFAULT NULL"),
     ("slot_index",       "ALTER TABLE matches ADD COLUMN IF NOT EXISTS slot_index       SMALLINT NOT NULL DEFAULT 0"),
     ("void_reason",      "ALTER TABLE matches ADD COLUMN IF NOT EXISTS void_reason      TEXT"),
+    ("vi",               "ALTER TABLE matches ADD COLUMN IF NOT EXISTS vi              TEXT"),
 ]
 
 
@@ -402,6 +462,7 @@ class Database:
         Insert a new match row on first contact.
         ON CONFLICT DO NOTHING so a re-scan never overwrites.
         """
+        data.setdefault("vi", None)
         sql = """
         INSERT INTO matches (
             id, tourney_id, iteration, slot_index, game_version,
@@ -418,7 +479,7 @@ class Database:
             odds_ht_draw_yes, odds_ht_draw_no,
             odds_win_nil_1, odds_win_nil_2, odds_no_goal,
             odds_cs, odds_fg_team1, odds_fg_team2,
-            overround, implied_home, implied_draw, implied_away
+            overround, implied_home, implied_draw, implied_away, vi
         ) VALUES (
             %(id)s, %(tourney_id)s, %(iteration)s, %(slot_index)s, %(game_version)s,
             %(league)s, %(league_id)s, %(kickoff_time)s,
@@ -434,7 +495,7 @@ class Database:
             %(odds_ht_draw_yes)s, %(odds_ht_draw_no)s,
             %(odds_win_nil_1)s, %(odds_win_nil_2)s, %(odds_no_goal)s,
             %(odds_cs)s, %(odds_fg_team1)s, %(odds_fg_team2)s,
-            %(overround)s, %(implied_home)s, %(implied_draw)s, %(implied_away)s
+            %(overround)s, %(implied_home)s, %(implied_draw)s, %(implied_away)s, %(vi)s
         )
         ON CONFLICT (id) DO NOTHING
         """
@@ -503,6 +564,75 @@ class Database:
         except Exception as e:
             logger.error(f"backfill_odds({match_id}): {e}")
             return False
+
+    def sync_live_state(self, match_id: int, t1: int, t2: int, minute: int,
+                        elapsed: int, vi: str = None, source: str = "detail",
+                        extra: dict = None, half: int = None) -> int:
+        """
+        Reconcile goal_data against a live frame, appending only the goals the
+        database does not already hold. Returns how many were added.
+
+        Two things this replaces. `record_goal` incremented the score column and
+        appended blindly, so two callers seeing the same delta stored the goal
+        twice; and every caller stamped the frame's own minute, so a monitor that
+        only looked again after a burst wrote all of those goals at one clock.
+        Both writers now go through one row lock, and a burst is spread over the
+        interval since the last stored goal and tagged est=1, because the frame
+        genuinely cannot say when each of them landed.
+
+        `vi` is the feed's own fixture counter ("xgame7_<n>"), which the detail
+        payload only starts serving about an hour after kickoff — the games list
+        carries it from the first live frame, so this is the one place it lands.
+        """
+        t1, t2 = int(t1 or 0), int(t2 or 0)
+        minute = int(minute or 0)
+        try:
+            with self.cursor() as cur:
+                if vi:
+                    cur.execute(
+                        "UPDATE matches SET vi = %s "
+                        "WHERE id = %s AND vi IS DISTINCT FROM %s",
+                        (vi, match_id, vi),
+                    )
+                cur.execute(
+                    "SELECT goal_data, team1_score, team2_score, status FROM matches "
+                    "WHERE id = %s FOR UPDATE",
+                    (match_id,),
+                )
+                row = cur.fetchone()
+                if not row:
+                    return 0
+                if row["status"] != 0:
+                    # status 1 is a settled result and 3 was judged untrustworthy
+                    # and left out of the finished set on purpose. Neither is a
+                    # late frame's to rewrite, downward especially.
+                    return 0
+                gd = row["goal_data"]
+                if isinstance(gd, str):
+                    gd = json.loads(gd or "[]")
+                fresh = place_missing_goals(gd, t1, t2, minute, elapsed,
+                                            source=source, extra=extra,
+                                            half=half)
+                if fresh:
+                    gd = list(gd or []) + fresh
+                    cur.execute(
+                        "UPDATE matches SET goal_data = %s::jsonb, "
+                        "team1_score = %s, team2_score = %s WHERE id = %s",
+                        (json.dumps(gd), t1, t2, match_id),
+                    )
+                    return len(fresh)
+                if (row["team1_score"], row["team2_score"]) != (t1, t2) and \
+                        (t1 + t2) >= ((row["team1_score"] or 0)
+                                      + (row["team2_score"] or 0)):
+                    # Score columns behind the log with no goal to add — a
+                    # writer died between the append and the increment.
+                    cur.execute(
+                        "UPDATE matches SET team1_score = %s, team2_score = %s "
+                        "WHERE id = %s", (t1, t2, match_id))
+                return 0
+        except Exception as e:
+            logger.error(f"sync_live_state({match_id}): {e}")
+            return 0
 
     def record_goal(self, match_id: int, goal: dict) -> bool:
         """

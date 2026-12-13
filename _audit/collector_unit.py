@@ -10,6 +10,7 @@ Run:  python _audit/collector_unit.py
 import os
 import sys
 import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -18,6 +19,7 @@ import psycopg2
 import config
 import collector as col
 import pricing
+from database import place_missing_goals
 
 
 class StubDB:
@@ -29,6 +31,8 @@ class StubDB:
         self.upserts = []
         self.backfills = []
         self.finished = []
+        self.syncs = []
+        self.snaps = []
         self.touches = 0
         self.reactivated = []
 
@@ -38,6 +42,19 @@ class StubDB:
     def upsert_match(self, record):
         self.upserts.append(record)
         return True
+
+    def sync_live_state(self, match_id, t1, t2, minute, elapsed, vi=None,
+                        source="detail", extra=None, half=None):
+        """Replay the real writer's arithmetic over a synthetic log, so the
+        assertions below test what would land in goal_data."""
+        self.syncs.append(dict(match_id=match_id, t1=t1, t2=t2, minute=minute,
+                               elapsed=elapsed, vi=vi, source=source))
+        log = [{"T": 1, "M": 1, "S": 60, "H": 1}] * int(self.row.get("team1_score") or 0) + \
+              [{"T": 2, "M": 2, "S": 120, "H": 1}] * int(self.row.get("team2_score") or 0)
+        fresh = place_missing_goals(log, t1, t2, minute, elapsed,
+                                    source=source, extra=extra, half=half)
+        self.goals.extend(fresh)
+        return len(fresh)
 
     def record_goal(self, match_id, goal):
         self.goals.append(goal)
@@ -56,6 +73,14 @@ class StubDB:
 
     def touch(self, match_id):
         self.touches += 1
+        return True
+
+    def database_size(self):
+        return 0
+
+    def record_snapshot(self, match_id, grid, **kw):
+        self.snaps.append((match_id, len(grid), kw.get("live"), kw.get("minute"),
+                           kw.get("score1"), kw.get("score2")))
         return True
 
     def reactivate(self, match_id):
@@ -149,6 +174,11 @@ for entry in live:
             assert all(k in g for k in ("lh", "ld", "la", "suspended")), \
                 f"goal snapshot lost the live 1X2: {g}"
     assert db.touches == 1, "a poll must heartbeat the row so staleness is real"
+    assert db.syncs and db.syncs[-1]["source"] == "detail", \
+        "the goal delta goes through the reconciling writer, not a blind append"
+    print(f"     sync -> {db.syncs[-1]}")
+    if detail.get("VI"):
+        assert db.syncs[-1]["vi"] == detail["VI"], "the feed's fixture index was dropped"
     tested += 1
     if tested >= 3:
         break
@@ -224,6 +254,9 @@ print("=" * 72)
 # poll never reached the finish check and the row stayed open forever.
 print(f"  stateless entries on the list right now: "
       f"{len(by_phase.get('stateless', []))}")
+budget = config.STATELESS_MAX_SECS
+print(f"  a monitor now tolerates {budget}s of empty frames, not "
+      f"{int(budget / config.POLL_INTERVAL)} polls in a row")
 conn = psycopg2.connect(config.DATABASE_URL, connect_timeout=10)
 cur = conn.cursor()
 cur.execute("SELECT id FROM matches WHERE status = 3 "
@@ -245,11 +278,20 @@ for mid in void_ids:
         "a row with no feed state must not be pulled back into collection"
     assert m._stateless == 1, "one stateless poll should count as one"
 
-    # Enough of them and the monitor stops watching, so the row is left for the
-    # reconciler instead of being polled at POLL_INTERVAL forever.
-    for _ in range(config.STATELESS_POLLS - 1):
+    # Sixty seconds of empty frames used to be enough to abandon a fixture,
+    # which is how a monitor ended up first seeing a score several goals higher.
+    for _ in range(30):
         m._poll_once()
-    print(f"  [{mid}] after {config.STATELESS_POLLS} polls: "
+    print(f"  [{mid}] after 31 empty polls ({budget}s budget not spent): "
+          f"gave_up={m.gave_up} writes={len(db.upserts) + len(db.goals)}")
+    assert not m.gave_up, \
+        f"a {budget}s wall-clock budget, not a poll count, decides when to quit"
+
+    # Once the budget really is spent the monitor stops, so the row is left for
+    # the reconciler instead of being polled at POLL_INTERVAL forever.
+    m._stateless_since = time.time() - budget
+    m._poll_once()
+    print(f"  [{mid}] after the {budget}s budget: "
           f"gave_up={m.gave_up} writes={len(db.upserts) + len(db.goals)}")
     assert m.gave_up, "a fixture the feed dropped must eventually be given up on"
 
@@ -273,6 +315,42 @@ assert col.has_no_state({"I": "", "CPS": "", "TS": None}, {})
 assert not col.has_no_state({"I": "", "CPS": "1st half", "TS": 1200}, {"S1": 1})
 assert not col.has_no_state({"I": "Pre-game betting", "TS": 300}, {})
 print("  has_no_state() separates a dropped fixture from a quiet one")
+
+print()
+print("=" * 72)
+print("G. the games list carries the clock, the score and VI for the whole board")
+print("=" * 72)
+# The board frame is one request per SCAN_INTERVAL and never drops a fixture, so
+# it is the writer that survives a throttled detail poll. VI — the feed's own
+# fixture counter — only appears here while a match is live.
+with_vi = [e for e in live if e.get("VI")]
+print(f"  live entries: {len(live)}   carrying VI: {len(with_vi)}")
+for e in live[:6]:
+    print(f"  [{e.get('I')}] VI={e.get('VI')} FS={(e.get('SC') or {}).get('FS')} "
+          f"TS={(e.get('SC') or {}).get('TS')} CP={(e.get('SC') or {}).get('CP')}")
+
+eng = col.Engine.__new__(col.Engine)
+eng.db = StubDB({"team1_score": 0, "team2_score": 0, "kickoff_time": 0})
+eng._board = {}
+harv = 0
+for e in live[:8]:
+    sc = e.get("SC") or {}
+    fs = sc.get("FS") or {}
+    if not fs:
+        continue
+    before = len(eng.db.syncs)
+    eng._harvest(e, sc, col.read_status(sc), sc.get("TS") or 0)
+    assert len(eng.db.syncs) == before + 1, "a live board frame must reach the writer"
+    s = eng.db.syncs[-1]
+    assert s["source"] == "list" and s["vi"] == e.get("VI"), s
+    ts = sc.get("TS") or 0
+    assert s["minute"] == (min(ts // 60, 90) if ts else 0), f"minute {s} from TS {ts}"
+    assert s["t1"] == int(fs.get("S1") or 0) and s["t2"] == int(fs.get("S2") or 0), s
+    n = len(eng.db.syncs)
+    eng._harvest(e, sc, col.read_status(sc), ts)      # next scan, same frame
+    assert len(eng.db.syncs) == n, "an unchanged frame must not query the database"
+    harv += 1
+print(f"  {harv} board frames healed through _harvest; repeats were served from cache")
 
 print()
 print("ALL CAPTURE ASSERTIONS PASSED")
