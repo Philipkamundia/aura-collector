@@ -371,6 +371,23 @@ class Database:
     def _setup_schema(self):
         with self.cursor() as cur:
             cur.execute(CREATE_MATCHES)
+
+            # Columns before indexes. idx_vi is a partial index on a column this
+            # build introduces, and CREATE INDEX on a missing column aborts the
+            # whole schema step: the collector thread then crash-loops from boot
+            # and writes nothing at all, while the predictor thread — a separate
+            # thread in the same process — keeps writing and hides the outage.
+            cur.execute("""
+                SELECT column_name
+                FROM information_schema.columns
+                WHERE table_name = 'matches'
+            """)
+            existing = {r["column_name"] for r in cur.fetchall()}
+            for col_name, alter_sql in MIGRATIONS:
+                if col_name not in existing:
+                    cur.execute(alter_sql)
+                    logger.info(f"Migration: added column '{col_name}'")
+
             for idx in CREATE_INDEXES:
                 cur.execute(idx)
             cur.execute(CREATE_FUNCTION)
@@ -391,18 +408,6 @@ class Database:
                 cur.execute("ALTER TABLE odds_snapshots "
                             "ALTER COLUMN grid TYPE json USING (grid::text)::json")
                 logger.info("Migration: odds_snapshots.grid jsonb -> json")
-
-            # Migrations: add any missing columns
-            cur.execute("""
-                SELECT column_name
-                FROM information_schema.columns
-                WHERE table_name = 'matches'
-            """)
-            existing = {r["column_name"] for r in cur.fetchall()}
-            for col_name, alter_sql in MIGRATIONS:
-                if col_name not in existing:
-                    cur.execute(alter_sql)
-                    logger.info(f"Migration: added column '{col_name}'")
 
         logger.debug("Schema ready.")
 
